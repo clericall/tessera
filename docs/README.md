@@ -22,9 +22,11 @@ You should see `Hello, Ada!`.
 | Diagnose a build or runtime problem | [Troubleshooting](wiki/Troubleshooting.md) |
 
 Start at [Wiki Home](wiki/Home.md) to browse these guides offline. The Markdown files in
-`docs/wiki/` are the source for the GitHub wiki. To publish updates, run
-`python tools/publish_wiki.py` from a checkout with Git push access. GitHub requires
-the first Home page to be saved in the Wiki tab before it provides the wiki Git repository.
+`docs/wiki/` are the source for the GitHub wiki. GitHub creates its separate Git repository
+when a maintainer saves the first page in the Wiki tab. To import all guides, save that page
+as **Home** in Markdown with only `Import Tessera` in the body. The [wiki workflow](../.github/workflows/wiki.yml)
+checks for that placeholder and skips any wiki containing other pages. To publish later
+updates, run `python tools/publish_wiki.py` from a checkout with Git push access.
 
 ## Historical records
 

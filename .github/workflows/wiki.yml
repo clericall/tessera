@@ -1,0 +1,22 @@
+name: Initialize Tessera wiki
+on: gollum
+permissions:
+  contents: write
+jobs:
+  import:
+    if: github.repository == 'clericall/tessera' && github.event.pages[0].page_name == 'Home'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}.wiki
+          ref: master
+          path: wiki
+      - name: Populate a new Home page marked for import
+        run: |
+          git -C wiki config user.name 'github-actions[bot]'
+          git -C wiki config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 tools/publish_wiki.py --initialize wiki
