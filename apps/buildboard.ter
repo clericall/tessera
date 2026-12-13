@@ -1,0 +1,71 @@
+// Latest CI result per job. Usage: buildboard [address] [existing data directory]
+import "../std/http.ter";
+
+fn valid_job(job: str) -> bool {
+    if len(job) == 0 || len(job) > 64 { return false; }
+    for i in 0..len(job) {
+        let c = job[i];
+        let letter = c >= 'a' && c <= 'z';
+        let digit = c >= '0' && c <= '9';
+        if !letter && !digit && c != '-' && c != '_' { return false; }
+    }
+    return true;
+}
+
+fn record(req: Request, job: str, file: str) -> i64 {
+    let body = http_body(req.id);
+    if len(body) > 2048 { return reply_error(req, 413, "result exceeds 2048 bytes"); }
+
+    // First line is the status. The rest may be a multiline failure summary.
+    var end = 0;
+    while end < len(body) && body[end] != '\n' { end += 1; }
+    let detail = substr(body, end + 1, len(body));
+    if end > 0 && body[end - 1] == '\r' { end -= 1; }
+    let state = substr(body, 0, end);
+    if state != "running" && state != "passed" && state != "failed" && state != "cancelled" {
+        return reply_error(req, 400, "expected running, passed, failed or cancelled on line 1");
+    }
+
+    let result = "{\"job\":" + json_quote(job)
+               + ",\"status\":" + json_quote(state)
+               + ",\"detail\":" + json_quote(detail)
+               + ",\"updated_ms\":" + int_str(now_ms()) + "}";
+    if write_text(file, result) != 0 { return reply_error(req, 500, "could not save result"); }
+    return reply_json(req, 200, result);
+}
+
+fn route(req: Request, dir: str) -> i64 {
+    let reading = req.method == "GET" || req.method == "HEAD";
+    if req.path == "/health" {
+        if reading { return reply_json(req, 200, "{\"ok\":true}"); }
+        return reply_error(req, 405, "use GET or HEAD");
+    }
+    let prefix = "/builds/";
+    if !starts_with(req.path, prefix) { return reply_error(req, 404, "unknown route"); }
+    let job = substr(req.path, len(prefix), len(req.path));
+    if !valid_job(job) { return reply_error(req, 400, "invalid job name"); }
+    let file = dir + "/buildboard-" + job + ".json";
+    if reading {
+        let result = read_text(file);
+        if len(result) == 0 { return reply_error(req, 404, "no result yet"); }
+        return reply_json(req, 200, result);
+    }
+    if req.method == "PUT" { return record(req, job, file); }
+    return reply_error(req, 405, "use GET, HEAD or PUT");
+}
+
+fn main() -> i64 {
+    let address = if argc() > 0 { arg(0) } else { "127.0.0.1:8080" };
+    let dir = if argc() > 1 { arg(1) } else { "." };
+    let listener = http_listen(address);
+    if listener < 0 { print_str("cannot listen on " + address); return 1; }
+    print_str("Buildboard listening on http://" + http_addr(listener));
+    flush();
+    loop {
+        let req = accept_request(listener);
+        if req.id < 0 { break; }
+        if route(req, dir) < 0 { print_str("could not send reply"); }
+    }
+    http_close(listener);
+    return 1;
+}

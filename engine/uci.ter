@@ -698,7 +698,7 @@ fn main() -> i64 {
         } else if line[0] == 112 {
             let fb: i64 = find_fen(line);
             if fb > 0 { pos = from_fen_at(line, fb); } else { pos = from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"); }
-            let j: i64 = find_moves(line);
+            var j: i64 = find_moves(line);
             if j > 0 {
                 while j + 4 <= L {
                     if line[j] < 97 || line[j] > 104 { break; }

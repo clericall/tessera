@@ -2,8 +2,12 @@
 //! token stream. Produces a [`Module`] plus a list of recoverable
 //! [`ParseError`]s (never panics; best-effort recovery to the next item).
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use tessera_ast::*;
-use tessera_lexer::{tokenize, Span, Tok, Token};
+use tessera_lexer::{tokenize, Span, Tok, Token, ERRORS_OMITTED, MAX_ERRORS};
 
 pub use tessera_ast::{AssignOp, BinOp, UnaryOp};
 
@@ -15,11 +19,25 @@ pub struct ParseError {
 }
 
 struct Parser<'a> {
-    toks: &'a [Token],
+    toks: Vec<Token>,
     src: &'a str,
     pos: usize,
     last_hi: usize,
+    depth: usize,
+    tree_height: usize,
     errors: Vec<ParseError>,
+}
+
+// Bound both recursive descent and the left-deep trees built by iterative
+// operator parsing. Even dropping an arbitrarily deep boxed AST can overflow.
+const MAX_NESTING: usize = 48;
+const MAX_TREE_HEIGHT: usize = 128;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ExprMode {
+    Value,
+    BeforeBody,
+    BlockStatement,
 }
 
 enum Infix {
@@ -28,8 +46,44 @@ enum Infix {
 }
 
 impl<'a> Parser<'a> {
-    fn new(toks: &'a [Token], src: &'a str) -> Self {
-        Parser { toks, src, pos: 0, last_hi: 0, errors: Vec::new() }
+    fn new(src: &'a str) -> Self {
+        let (toks, lex_errors) = tokenize(src);
+        let errors = lex_errors.into_iter().map(|e| ParseError {
+            span: e.span, message: e.message, help: e.help,
+        }).collect();
+        Parser { toks, src, pos: 0, last_hi: 0, depth: 0, tree_height: 0, errors }
+    }
+
+    fn into_errors(mut self) -> Vec<ParseError> {
+        self.errors.sort_by_key(|e| e.span.lo);
+        if let Some(last) = self.errors.get_mut(MAX_ERRORS) {
+            last.message = ERRORS_OMITTED.into();
+            last.help = None;
+            self.errors.truncate(MAX_ERRORS + 1);
+        }
+        self.errors
+    }
+
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
+        if self.depth >= MAX_NESTING {
+            return Err(self.err("syntax nesting limit exceeded", self.span()));
+        }
+        // Siblings (arguments, array elements, statements) share a parent.
+        // Carry the tallest one out, including operators inside parentheses.
+        let siblings = std::mem::take(&mut self.tree_height);
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        self.tree_height = siblings.max(self.tree_height + 1);
+        result
+    }
+
+    fn wrap_operand(&mut self) -> Result<(), ParseError> {
+        self.tree_height += 1;
+        if self.tree_height > MAX_TREE_HEIGHT {
+            return Err(self.err("expression depth limit exceeded", self.span()));
+        }
+        Ok(())
     }
 
     // -- token cursor ------------------------------------------------------
@@ -118,27 +172,6 @@ impl<'a> Parser<'a> {
         Expr { kind, span: Span::new(start.lo, self.last_hi) }
     }
 
-    fn decode_char(&self, raw: &str) -> i64 {
-        let b = raw.as_bytes();
-        if b.len() < 3 {
-            return 0;
-        }
-        let inner = &raw[1..raw.len() - 1];
-        if inner.as_bytes()[0] == b'\\' {
-            let e = if inner.len() >= 2 { inner.as_bytes()[1] } else { 0 };
-            return match e {
-                b'n' => 10,
-                b't' => 9,
-                b'r' => 13,
-                b'0' => 0,
-                b'\\' => 92,
-                b'\'' => 39,
-                _ => e as i64,
-            };
-        }
-        inner.bytes().next().unwrap_or(0) as i64
-    }
-
     fn peek_is_ctrl(&self) -> bool {
         self.at_kw("if") || self.at_kw("while") || self.at_kw("for") || self.at_kw("loop") || self.at(Tok::LBrace)
     }
@@ -146,15 +179,24 @@ impl<'a> Parser<'a> {
     // -- module ------------------------------------------------------------
     fn parse_module(&mut self) -> Module {
         let mut items = Vec::new();
+        // Lex errors may come after parse errors in the source. Keep the
+        // first errors from each phase until they are merged in source order.
+        let limit = self.errors.len() + MAX_ERRORS + 1;
         loop {
             while self.eat(Tok::Semi) {}
             if self.at(Tok::Eof) {
                 break;
             }
+            let before = self.pos;
             match self.parse_item() {
                 Ok(it) => items.push(it),
                 Err(e) => {
-                    self.errors.push(e);
+                    if self.errors.len() < limit {
+                        self.errors.push(e);
+                    }
+                    if self.pos == before {
+                        self.bump();
+                    }
                     self.recover_item();
                 }
             }
@@ -163,13 +205,9 @@ impl<'a> Parser<'a> {
     }
 
     fn recover_item(&mut self) {
-        if !self.at(Tok::Eof) {
-            self.bump();
-        }
+        // All item parsers consume their introducer. The next item may already
+        // be under the cursor, for example after a missing `;` or `}`.
         while !self.at(Tok::Eof) {
-            if self.at(Tok::RBrace) {
-                break;
-            }
             if self.at(Tok::Keyword) && is_item_start(self.peek_text()) {
                 break;
             }
@@ -187,7 +225,7 @@ impl<'a> Parser<'a> {
             let name = self.expect_ident()?;
             let ty = if self.eat(Tok::Colon) { Some(self.parse_type()?) } else { None };
             self.expect(Tok::Eq, "`=`")?;
-            let value = self.parse_expr(0)?;
+            let value = self.parse_expr()?;
             self.expect(Tok::Semi, "`;`")?;
             return Ok(Item { kind: ItemKind::Const { name, ty, value }, span: Span::new(start.lo, self.last_hi) });
         }
@@ -197,7 +235,7 @@ impl<'a> Parser<'a> {
             self.expect(Tok::Colon, "`:`")?;
             let ty = self.parse_type()?;
             self.expect(Tok::Eq, "`=`")?;
-            let value = self.parse_expr(0)?;
+            let value = self.parse_expr()?;
             self.expect(Tok::Semi, "`;`")?;
             return Ok(Item { kind: ItemKind::Static { name, ty, value }, span: Span::new(start.lo, self.last_hi) });
         }
@@ -307,7 +345,7 @@ impl<'a> Parser<'a> {
             }
             let vs = self.span();
             let vname = self.expect_ident()?;
-            let value = if self.eat(Tok::Eq) { Some(self.parse_expr(0)?) } else { None };
+            let value = if self.eat(Tok::Eq) { Some(self.parse_expr()?) } else { None };
             variants.push(Variant { name: vname, value, span: Span::new(vs.lo, self.last_hi) });
             if self.eat(Tok::Comma) {
                 continue;
@@ -323,6 +361,10 @@ impl<'a> Parser<'a> {
 
     // -- types -------------------------------------------------------------
     fn parse_type(&mut self) -> Result<Ty, ParseError> {
+        self.nested(Self::parse_type_inner)
+    }
+
+    fn parse_type_inner(&mut self) -> Result<Ty, ParseError> {
         let start = self.span();
         match self.tok() {
             Tok::Amp => {
@@ -343,7 +385,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let elem = self.parse_type()?;
                     self.expect(Tok::Semi, "`;` in array type `[T; N]`")?;
-                    let len = self.parse_expr(0)?;
+                    let len = self.parse_expr()?;
                     self.expect(Tok::RBracket, "`]`")?;
                     Ok(Ty::Array { elem: Box::new(elem), len: Box::new(len), span: Span::new(start.lo, self.last_hi) })
                 }
@@ -366,19 +408,38 @@ impl<'a> Parser<'a> {
     }
 
     // -- expressions -------------------------------------------------------
-    pub fn parse_expr(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+    fn parse_expr(&mut self) -> Result<Expr, ParseError> {
+        self.expr_in(0, ExprMode::Value)
+    }
+
+    fn expr_in(&mut self, min_bp: u8, mode: ExprMode) -> Result<Expr, ParseError> {
+        self.nested(|p| p.parse_expr_bp(min_bp, mode))
+    }
+
+    fn parse_expr_bp(&mut self, min_bp: u8, mode: ExprMode) -> Result<Expr, ParseError> {
         let start = self.span();
-        let mut lhs = self.parse_prefix()?;
-        loop {
-            let (lbp, rbp, infix) = match infix_bp(self.tok()) {
-                Some(x) => x,
-                None => break,
-            };
+        let operand = if mode == ExprMode::BeforeBody { mode } else { ExprMode::Value };
+        let mut lhs = if let Some(op) = prefix_op(self.tok()) {
+            self.bump();
+            // Above multiplicative operators, below calls, indexing and casts.
+            let expr = Box::new(self.expr_in(15, operand)?);
+            self.fin(ExprKind::Unary { op, expr }, start)
+        } else {
+            let atom = self.parse_atom(mode)?;
+            // At statement position an `if` without `else` or a loop has no
+            // value. In `if done { return 0; } -1`, the minus starts the tail.
+            if mode == ExprMode::BlockStatement && ends_statement(&atom.kind) {
+                return Ok(atom);
+            }
+            self.parse_postfix(atom)?
+        };
+        while let Some((lbp, rbp, infix)) = infix_bp(self.tok()) {
             if lbp < min_bp {
                 break;
             }
             self.bump();
-            let rhs = self.parse_expr(rbp)?;
+            let rhs = self.expr_in(rbp, operand)?;
+            self.wrap_operand()?;
             lhs = match infix {
                 Infix::Bin(b) => self.fin(
                     ExprKind::Binary { op: b, lhs: Box::new(lhs), rhs: Box::new(rhs) },
@@ -393,26 +454,7 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
-        let start = self.span();
-        let op = match self.tok() {
-            Tok::Minus => Some(UnaryOp::Neg),
-            Tok::Bang => Some(UnaryOp::Not),
-            Tok::Tilde => Some(UnaryOp::BitNot),
-            Tok::Star => Some(UnaryOp::Deref),
-            Tok::Amp => Some(UnaryOp::Ref),
-            _ => None,
-        };
-        if let Some(op) = op {
-            self.bump();
-            let e = self.parse_prefix()?;
-            return Ok(self.fin(ExprKind::Unary { op, expr: Box::new(e) }, start));
-        }
-        self.parse_postfix()
-    }
-
-    fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
-        let mut e = self.parse_atom()?;
+    fn parse_postfix(&mut self, mut e: Expr) -> Result<Expr, ParseError> {
         loop {
             let start = e.span;
             match self.tok() {
@@ -423,7 +465,7 @@ impl<'a> Parser<'a> {
                 }
                 Tok::LBracket => {
                     self.bump();
-                    let idx = self.parse_expr(0)?;
+                    let idx = self.parse_expr()?;
                     self.expect(Tok::RBracket, "`]`")?;
                     e = self.fin(ExprKind::Index { base: Box::new(e), index: Box::new(idx) }, start);
                 }
@@ -440,10 +482,10 @@ impl<'a> Parser<'a> {
                 Tok::Question => {
                     return Err(self.err("the `?` operator is not supported yet", self.span()));
                 }
-                _ => break,
+                _ => return Ok(e),
             }
+            self.wrap_operand()?;
         }
-        Ok(e)
     }
 
     fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
@@ -452,7 +494,7 @@ impl<'a> Parser<'a> {
             return Ok(v);
         }
         loop {
-            v.push(self.parse_expr(0)?);
+            v.push(self.parse_expr()?);
             if self.eat(Tok::Comma) {
                 if self.at(Tok::RParen) {
                     self.bump();
@@ -466,7 +508,7 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
-    fn parse_atom(&mut self) -> Result<Expr, ParseError> {
+    fn parse_atom(&mut self, mode: ExprMode) -> Result<Expr, ParseError> {
         let start = self.span();
         match self.tok() {
             Tok::Int => {
@@ -475,8 +517,7 @@ impl<'a> Parser<'a> {
                 Ok(self.fin(ExprKind::Lit(Lit::Int(self.text(sp).to_string())), start))
             }
             Tok::Float => {
-                let sp = self.span();
-                self.bump();
+                let sp = self.bump();
                 Ok(self.fin(ExprKind::Lit(Lit::Float(self.text(sp).to_string())), start))
             }
             Tok::Str => {
@@ -485,9 +526,11 @@ impl<'a> Parser<'a> {
                 Ok(self.fin(ExprKind::Lit(Lit::Str(self.text(sp).to_string())), start))
             }
             Tok::Char => {
-                let sp = self.span();
+                // The lexer already diagnosed malformed literals. Use a recovery
+                // value so parsing can continue through the enclosing item.
+                let value = self.toks[self.pos].byte_value(self.src).unwrap_or_default();
                 self.bump();
-                Ok(self.fin(ExprKind::Lit(Lit::Char(self.decode_char(self.text(sp)))), start))
+                Ok(self.fin(ExprKind::Lit(Lit::Char(i64::from(value))), start))
             }
             Tok::Keyword if self.at_kw("true") => {
                 self.bump();
@@ -498,16 +541,11 @@ impl<'a> Parser<'a> {
                 Ok(self.fin(ExprKind::Lit(Lit::Bool(false)), start))
             }
             Tok::Ident => {
-                let mut segs = vec![self.expect_ident()?];
-                while self.at(Tok::ColonColon) {
-                    self.bump();
-                    segs.push(self.expect_ident()?);
-                }
-                // `Ident { ... }` is a struct literal only when the brace is
-                // followed by `}` (empty) or `Ident :` (a field). Otherwise the
-                // `{` begins a block (e.g. `if cond { ... }`), not a struct lit.
+                let mut segs = self.parse_path_segs()?;
+                // `if cond {}` has an empty body. Delimited subexpressions
+                // like `if test(Empty {}) {}` can still contain empty structs.
                 let is_struct_lit = self.at(Tok::LBrace)
-                    && (self.tok2() == Tok::RBrace
+                    && ((mode != ExprMode::BeforeBody && self.tok2() == Tok::RBrace)
                         || (self.tok2() == Tok::Ident && self.tok3() == Tok::Colon));
                 if is_struct_lit {
                     self.bump(); // consume `{`
@@ -518,7 +556,7 @@ impl<'a> Parser<'a> {
                         }
                         let fname = self.expect_ident()?;
                         self.expect(Tok::Colon, "`:`")?;
-                        let fe = self.parse_expr(0)?;
+                        let fe = self.parse_expr()?;
                         fields.push((fname, fe));
                         if self.eat(Tok::Comma) {
                             continue;
@@ -551,8 +589,9 @@ impl<'a> Parser<'a> {
                 if self.eat(Tok::RParen) {
                     return Ok(self.fin(ExprKind::Unit, start));
                 }
-                let e = self.parse_expr(0)?;
+                let mut e = self.parse_expr()?;
                 self.expect(Tok::RParen, "`)`")?;
+                e.span = Span::new(start.lo, self.last_hi);
                 Ok(e)
             }
             Tok::LBracket => {
@@ -561,9 +600,9 @@ impl<'a> Parser<'a> {
                 if self.eat(Tok::RBracket) {
                     return Ok(self.fin(ExprKind::ArrayLit(Vec::new()), start));
                 }
-                let first = self.parse_expr(0)?;
+                let first = self.parse_expr()?;
                 if self.eat(Tok::Semi) {
-                    let len = self.parse_expr(0)?;
+                    let len = self.parse_expr()?;
                     self.expect(Tok::RBracket, "`]`")?;
                     return Ok(self.fin(ExprKind::ArrayRepeat { value: Box::new(first), len: Box::new(len) }, start));
                 }
@@ -574,7 +613,7 @@ impl<'a> Parser<'a> {
                             self.bump();
                             break;
                         }
-                        items.push(self.parse_expr(0)?);
+                        items.push(self.parse_expr()?);
                         continue;
                     }
                     if self.at(Tok::RBracket) {
@@ -592,12 +631,12 @@ impl<'a> Parser<'a> {
     fn parse_if(&mut self) -> Result<Expr, ParseError> {
         let start = self.span();
         self.bump(); // if
-        let cond = Box::new(self.parse_expr(0)?);
+        let cond = Box::new(self.expr_in(0, ExprMode::BeforeBody)?);
         let then = self.parse_block()?;
         let els = if self.at_kw("else") {
             self.bump();
             if self.at_kw("if") {
-                Some(Box::new(self.parse_if()?))
+                Some(Box::new(self.nested(Self::parse_if)?))
             } else {
                 let b = self.parse_block()?;
                 let sp = b.span;
@@ -612,7 +651,7 @@ impl<'a> Parser<'a> {
     fn parse_while(&mut self) -> Result<Expr, ParseError> {
         let start = self.span();
         self.bump();
-        let cond = Box::new(self.parse_expr(0)?);
+        let cond = Box::new(self.expr_in(0, ExprMode::BeforeBody)?);
         let body = self.parse_block()?;
         Ok(self.fin(ExprKind::While { cond, body }, start))
     }
@@ -629,7 +668,7 @@ impl<'a> Parser<'a> {
         self.bump();
         let name = self.expect_ident()?;
         self.expect_kw("in", "`in`")?;
-        let iter = Box::new(self.parse_expr(0)?);
+        let iter = Box::new(self.expr_in(0, ExprMode::BeforeBody)?);
         let body = self.parse_block()?;
         Ok(self.fin(ExprKind::For { name, iter, body }, start))
     }
@@ -640,15 +679,12 @@ impl<'a> Parser<'a> {
         let mut stmts = Vec::new();
         let mut tail = None;
         loop {
+            while self.eat(Tok::Semi) {}
             if self.at(Tok::RBrace) {
                 break;
             }
             if self.at(Tok::Eof) {
                 return Err(self.err("unclosed block; expected `}`", Span::new(start.lo, self.last_hi)));
-            }
-            while self.eat(Tok::Semi) {}
-            if self.at(Tok::RBrace) {
-                break;
             }
             let ss = self.span();
             if self.at_kw("let") || self.at_kw("var") {
@@ -656,34 +692,32 @@ impl<'a> Parser<'a> {
                 self.expect(Tok::Semi, "`;`")?;
                 continue;
             }
-            if self.at_kw("return") {
-                stmts.push(self.parse_return()?);
-                self.eat(Tok::Semi);
-                continue;
-            }
-            if self.at_kw("break") {
-                self.bump();
-                stmts.push(Stmt { kind: StmtKind::Break, span: Span::new(ss.lo, self.last_hi) });
-                self.eat(Tok::Semi);
-                continue;
-            }
-            if self.at_kw("continue") {
-                self.bump();
-                stmts.push(Stmt { kind: StmtKind::Continue, span: Span::new(ss.lo, self.last_hi) });
-                self.eat(Tok::Semi);
+            if self.at_kw("return") || self.at_kw("break") || self.at_kw("continue") {
+                if self.at_kw("return") {
+                    stmts.push(self.parse_return()?);
+                } else {
+                    let kind = if self.at_kw("break") { StmtKind::Break } else { StmtKind::Continue };
+                    stmts.push(Stmt { kind, span: self.bump() });
+                }
+                if !self.at(Tok::RBrace) && !self.at(Tok::Eof) {
+                    self.expect(Tok::Semi, "`;` or `}`")?;
+                }
                 continue;
             }
             let blocklike = self.peek_is_ctrl();
-            let e = self.parse_expr(0)?;
-            if self.eat(Tok::Semi) {
-                stmts.push(Stmt { kind: StmtKind::Expr(e), span: Span::new(ss.lo, self.last_hi) });
-            } else if self.at(Tok::RBrace) {
-                tail = Some(Box::new(e));
-            } else if blocklike {
-                stmts.push(Stmt { kind: StmtKind::Expr(e), span: Span::new(ss.lo, self.last_hi) });
-            } else {
-                return Err(self.err("expected `;` or `}`", self.span()));
+            let mode = if blocklike { ExprMode::BlockStatement } else { ExprMode::Value };
+            let e = self.expr_in(0, mode)?;
+            if !self.eat(Tok::Semi) {
+                if self.at(Tok::RBrace) {
+                    tail = Some(Box::new(e));
+                    break;
+                }
+                if !blocklike || !matches!(e.kind, ExprKind::If { .. } | ExprKind::While { .. }
+                    | ExprKind::Loop(_) | ExprKind::For { .. } | ExprKind::Block(_)) {
+                    return Err(self.err("expected `;` or `}`", self.span()));
+                }
             }
+            stmts.push(Stmt { kind: StmtKind::Expr(e), span: Span::new(ss.lo, self.last_hi) });
         }
         let rb = self.expect(Tok::RBrace, "`}`")?;
         Ok(Block { stmts, tail, span: Span::new(start.lo, rb.hi) })
@@ -694,7 +728,7 @@ impl<'a> Parser<'a> {
         let mutable = if self.at_kw("var") { self.bump(); true } else { self.expect_kw("let", "`let`")?; false };
         let name = self.expect_ident()?;
         let ty = if self.eat(Tok::Colon) { Some(self.parse_type()?) } else { None };
-        let init = if self.eat(Tok::Eq) { Some(self.parse_expr(0)?) } else { None };
+        let init = if self.eat(Tok::Eq) { Some(self.parse_expr()?) } else { None };
         Ok(Stmt { kind: StmtKind::Let { name, ty, init, mutable }, span: Span::new(start.lo, self.last_hi) })
     }
 
@@ -704,7 +738,7 @@ impl<'a> Parser<'a> {
         let init = if self.at(Tok::Semi) || self.at(Tok::RBrace) || self.at(Tok::Eof) {
             None
         } else {
-            Some(self.parse_expr(0)?)
+            Some(self.parse_expr()?)
         };
         Ok(Stmt { kind: StmtKind::Return(init), span: Span::new(start.lo, self.last_hi) })
     }
@@ -712,6 +746,27 @@ impl<'a> Parser<'a> {
 
 fn is_item_start(s: &str) -> bool {
     matches!(s, "const" | "static" | "fn" | "struct" | "enum" | "type" | "import")
+}
+
+fn ends_statement(kind: &ExprKind) -> bool {
+    match kind {
+        ExprKind::While { .. } | ExprKind::For { .. } | ExprKind::Loop(_) => true,
+        ExprKind::If { els: None, .. } => true,
+        ExprKind::If { then, els: Some(e), .. } => then.tail.is_none() && ends_statement(&e.kind),
+        ExprKind::Block(b) => b.tail.is_none(),
+        _ => false,
+    }
+}
+
+fn prefix_op(tok: Tok) -> Option<UnaryOp> {
+    match tok {
+        Tok::Minus => Some(UnaryOp::Neg),
+        Tok::Bang => Some(UnaryOp::Not),
+        Tok::Tilde => Some(UnaryOp::BitNot),
+        Tok::Star => Some(UnaryOp::Deref),
+        Tok::Amp => Some(UnaryOp::Ref),
+        _ => None,
+    }
 }
 
 fn infix_bp(t: Tok) -> Option<(u8, u8, Infix)> {
@@ -773,103 +828,120 @@ pub struct FileDiagnostic {
 /// Returns the merged module, the diagnostics for `path` itself (spans refer to
 /// its own source, so existing renderers keep working) and the diagnostics of
 /// every imported file.
-pub fn parse_file(path: &std::path::Path) -> (Module, Vec<ParseError>, Vec<FileDiagnostic>) {
-    let mut loaded: Vec<std::path::PathBuf> = Vec::new();
-    let mut imported: Vec<FileDiagnostic> = Vec::new();
-    let items = load_items(path, &mut loaded, &mut imported, None);
-    (Module { items }, Vec::new(), imported)
+pub fn parse_file(path: &Path) -> (Module, Vec<ParseError>, Vec<FileDiagnostic>) {
+    let (module, errors, imported, _) = parse_file_mapped(path);
+    (module, errors, imported)
 }
 
-fn load_items(
-    path: &std::path::Path,
-    loaded: &mut Vec<std::path::PathBuf>,
-    imported: &mut Vec<FileDiagnostic>,
-    via: Option<(&Item, &str, &str)>,
-) -> Vec<Item> {
-    let display = path.display().to_string();
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
+struct FileItems {
+    path: PathBuf,
+    src: Arc<str>,
+    items: std::vec::IntoIter<Item>,
+    reported: usize,
+}
+
+impl FileItems {
+    fn read(path: &Path) -> std::io::Result<(Self, Vec<ParseError>)> {
+        let src = Arc::from(std::fs::read_to_string(path)?);
+        let (module, errors) = parse(&src);
+        Ok((Self { path: path.to_path_buf(), src, items: module.items.into_iter(), reported: 0 }, errors))
+    }
+
+    fn report(&mut self, out: &mut Vec<FileDiagnostic>, mut err: ParseError) {
+        // FileDiagnostic owns a String for API compatibility. Bound the number
+        // of full-source copies even if every byte in an import is invalid.
+        if self.reported > MAX_ERRORS {
+            return;
+        }
+        if self.reported == MAX_ERRORS {
+            err.message = ERRORS_OMITTED.into();
+            err.help = None;
+        }
+        self.reported += 1;
+        out.push(FileDiagnostic { path: self.path.display().to_string(), src: self.src.to_string(), err });
+    }
+}
+
+/// Source path and shared file contents for an expanded item.
+pub type ItemOrigin = (String, Arc<str>);
+
+/// As [`parse_file`], with `(path, full source)` for each expanded item in
+/// `module.items` order. All spans are byte offsets local to that source.
+/// Use the item index to disambiguate identical spans in different files.
+pub fn parse_file_mapped(path: &Path) -> (Module, Vec<ParseError>, Vec<FileDiagnostic>, Vec<ItemOrigin>) {
+    let (root, errors) = match FileItems::read(path) {
+        Ok(file) => file,
         Err(e) => {
-            // Report a failed read against the `import` line of the file that
-            // asked for the module -- pointing at the missing file helps nobody.
-            let (err_path, err_src, span) = match via {
-                Some((item, parent_path, parent_src)) => {
-                    (parent_path.to_string(), parent_src.to_string(), item.span)
-                }
-                None => (display.clone(), String::new(), Span::new(0, 0)),
+            let err = ParseError {
+                span: Span::new(0, 0),
+                message: format!("cannot read `{}`: {e}", path.display()),
+                help: None,
             };
-            let message = match via {
-                Some(_) => format!("cannot read imported module `{display}`: {e}"),
-                None => format!("cannot read `{display}`: {e}"),
-            };
-            imported.push(FileDiagnostic {
-                path: err_path,
-                src: err_src,
-                err: ParseError {
-                    span,
-                    message,
-                    help: Some("import paths are relative to the importing file".into()),
-                },
-            });
-            return Vec::new();
+            return (Module { items: Vec::new() }, vec![err], Vec::new(), Vec::new());
         }
     };
 
-    // Include-once: a second import of the same file contributes nothing, and a
-    // cycle terminates instead of recursing forever.
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if loaded.iter().any(|p| p == &key) {
-        return Vec::new();
-    }
-    loaded.push(key);
-
-    let (module, mut errs) = parse(&src);
-    for err in errs.drain(..) {
-        imported.push(FileDiagnostic { path: display.clone(), src: src.clone(), err });
-    }
-
-    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let mut out = Vec::new();
-    for item in module.items {
-        match &item.kind {
-            ItemKind::Import { path: rel } => {
-                let target = if dir.as_os_str().is_empty() {
-                    std::path::PathBuf::from(rel)
-                } else {
-                    dir.join(rel)
-                };
-                let sub = load_items(&target, loaded, imported, Some((&item, &display, &src)));
-                out.extend(sub);
+    // Depth-first expansion without growing the call stack for long import chains.
+    let key = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut loaded = HashSet::from([key(path)]);
+    let mut stack = vec![root];
+    let mut items = Vec::new();
+    let mut origins = Vec::new();
+    let mut imported = Vec::new();
+    while let Some(file) = stack.last_mut() {
+        let Some(item) = file.items.next() else {
+            stack.pop();
+            continue;
+        };
+        let ItemKind::Import { path: rel } = &item.kind else {
+            origins.push((file.path.display().to_string(), Arc::clone(&file.src)));
+            items.push(item);
+            continue;
+        };
+        let target = file.path.with_file_name(rel);
+        let target_key = key(&target);
+        if loaded.contains(&target_key) {
+            continue;
+        }
+        match FileItems::read(&target) {
+            Ok((mut child, errs)) => {
+                loaded.insert(target_key);
+                for err in errs {
+                    child.report(&mut imported, err);
+                }
+                stack.push(child);
             }
-            _ => out.push(item),
+            Err(e) => file.report(&mut imported, ParseError {
+                span: item.span,
+                message: format!("cannot read imported module `{}`: {e}", target.display()),
+                help: Some("import paths are relative to the importing file".into()),
+            }),
         }
     }
-    out
+    (Module { items }, errors, imported, origins)
 }
 
-/// Parse a whole source file into a module, collecting recoverable errors.
+/// Parse a whole source file, collecting lexical and syntax errors in source order.
 pub fn parse(src: &str) -> (Module, Vec<ParseError>) {
-    let (toks, _lex) = tokenize(src);
-    let mut p = Parser::new(&toks, src);
+    let mut p = Parser::new(src);
     let module = p.parse_module();
-    (module, p.errors)
+    (module, p.into_errors())
 }
 
 /// Convenience for tests: parse a single expression and flag trailing tokens.
 pub fn parse_expr_str(src: &str) -> (Option<Expr>, Vec<ParseError>) {
-    let (toks, _lex) = tokenize(src);
-    let mut p = Parser::new(&toks, src);
-    match p.parse_expr(0) {
+    let mut p = Parser::new(src);
+    let expr = match p.parse_expr() {
         Ok(e) => {
-            let mut errs = Vec::new();
             if !p.at(Tok::Eof) {
-                errs.push(ParseError { span: p.span(), message: "unexpected trailing tokens".into(), help: None });
+                p.errors.push(p.err("unexpected trailing tokens", p.span()));
             }
-            (Some(e), errs)
+            Some(e)
         }
         Err(e) => {
             p.errors.push(e);
-            (None, p.errors)
+            None
         }
-    }
+    };
+    (expr, p.into_errors())
 }

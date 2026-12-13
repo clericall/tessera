@@ -7,7 +7,8 @@ members = [
     "crates/tessera_ast",
     "crates/tessera_parser",
     "crates/tessera_check",
-    "crates/tessera_backend_c",
+    "crates/tessera_backend_rust",
+    "crates/tessera_bytecode",
     "crates/tessera_nnue",
     "crates/tessera_vm",
 ]

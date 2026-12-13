@@ -60,13 +60,31 @@ fn cast_result_type_is_the_target_type() {
     let m = module("fn main() -> i64 { let a: i64 = 5; let b: i16 = a as i16; return 0; }");
     let (program, errors) = check(&m);
     assert!(errors.is_empty(), "{errors:?}");
-    let main_fn = program.funcs.iter().find(|f| f.name == "main").expect("main");
+    let main_fn = program
+        .funcs
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main");
     let var = main_fn
         .local_tys
         .iter()
-        .find(|t| matches!(t, tessera_check::Type::Int { bits: 16, signed: true }))
+        .find(|t| {
+            matches!(
+                t,
+                tessera_check::Type::Int {
+                    bits: 16,
+                    signed: true
+                }
+            )
+        })
         .expect("an i16 local");
-    assert!(matches!(var, tessera_check::Type::Int { bits: 16, signed: true }));
+    assert!(matches!(
+        var,
+        tessera_check::Type::Int {
+            bits: 16,
+            signed: true
+        }
+    ));
 }
 
 #[test]
@@ -79,7 +97,8 @@ fn casting_a_struct_is_rejected() {
 
 #[test]
 fn casting_a_string_is_rejected() {
-    let msg = check_err("fn main() -> i64 { let s: str = \"a\"; let x: i64 = s as i64; return x; }");
+    let msg =
+        check_err("fn main() -> i64 { let s: str = \"a\"; let x: i64 = s as i64; return x; }");
     assert!(msg.contains("cannot cast"), "{msg}");
 }
 
@@ -106,7 +125,9 @@ fn aliases_resolve_for_locals_params_and_returns() {
 
 #[test]
 fn aliases_of_aliases_resolve() {
-    check_ok("type Sq = i64;\ntype FileSq = Sq;\nfn main() -> i64 { let v: FileSq = 3; return v; }");
+    check_ok(
+        "type Sq = i64;\ntype FileSq = Sq;\nfn main() -> i64 { let v: FileSq = 3; return v; }",
+    );
 }
 
 #[test]
@@ -140,9 +161,13 @@ fn arrays_of_narrow_types_typecheck() {
 }
 
 #[test]
-fn functions_cannot_return_arrays() {
-    let msg = check_err("fn mk() -> [i64; 2] { let a: [i64; 2] = [1, 2]; return a; }");
-    assert!(msg.contains("cannot return an array"), "{msg}");
+fn functions_can_return_arrays_by_value() {
+    check_ok(
+        "fn mk() -> [i64; 2] { let a: [i64; 2] = [1, 2]; return a; } fn first() -> i64 { mk()[0] }",
+    );
+    check_ok("fn mk() -> [i16; 2] { [1, 2] } fn copy() -> [i16; 2] { mk() }");
+    check_err("fn mk() -> [i64; 2] { [1, 2, 3] }");
+    check_err("fn mk() -> [i64; 2] { [true, false] }");
 }
 
 #[test]

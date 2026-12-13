@@ -273,8 +273,8 @@ fn hce_eval(pos: Pos) -> i64 {
     var col: i64 = 0;
     while col < 2 {
         let sgn: i64 = 1 - 2 * col;
-        let ownr: u64 = pos.occ[col];
-        let oppr: u64 = pos.occ[1 - col];
+        var ownr: u64 = pos.occ[col];
+        var oppr: u64 = pos.occ[1 - col];
         if col == 1 { ownr = mirrorbb(ownr); oppr = mirrorbb(oppr); }
         score_side(pos, col, ownr, oppr, sgn);
         col += 1;

@@ -202,7 +202,7 @@ fn main() -> i64 {
             }
         } else if line[0] == 105 {
             putstr("readyok"); putc(10);
-        } else if line[0] == 112 && line[1] == 101 && line[2] == 114 && line[3] == 102 {
+        } else if L >= 4 && line[0] == 112 && line[1] == 101 && line[2] == 114 && line[3] == 102 {
             let pd: i64 = num_after(line, 6);
             QUIET = 1;
             var t1: i64 = perft_bb(from_fen_bb("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 0), pd, 0);
@@ -222,7 +222,7 @@ fn main() -> i64 {
         } else if line[0] == 112 {
             let fb: i64 = find_fen(line);
             if fb > 0 { pos = from_fen_bb(line, fb); } else { pos = from_fen_bb("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 0); }
-            let j: i64 = find_moves(line);
+            var j: i64 = find_moves(line);
             if j >= 0 {
                 while j + 4 <= L {
                     if line[j] < 97 || line[j] > 104 { break; }
@@ -294,7 +294,7 @@ fn main() -> i64 {
             putstr("nps "); putint(nps); putc(10);
         } else if line[0] == 115 {
             handle_setoption(line);
-        } else if line[0] == 101 && line[1] == 118 {
+        } else if L >= 2 && line[0] == 101 && line[1] == 118 {
             QUIET = 1;
             putstr("hce="); putint(hce_eval(pos));
             putstr(" stm="); putint(pos.stm);
@@ -313,7 +313,7 @@ fn main() -> i64 {
             }
             putc(10);
             QUIET = 0;
-        } else if line[0] == 102 && line[1] == 105 {
+        } else if L >= 2 && line[0] == 102 && line[1] == 105 {
             // dump the active feature indices (cross-checked against tools/gen_data.py)
             var v0: i64 = 0;
             while v0 < 2 {

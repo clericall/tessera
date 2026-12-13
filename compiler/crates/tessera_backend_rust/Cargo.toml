@@ -1,12 +1,14 @@
 [package]
-name = "tessera_backend_c"
+name = "tessera_backend_rust"
 version = "0.1.0"
 edition = "2021"
-description = "Tessera C backend (typed IR -> readable C)"
+description = "Native backend for the Tessera compiler"
+
+[lib]
+path = "src/lib.rs"
 
 [dependencies]
 tessera_check = { path = "../tessera_check" }
 
 [dev-dependencies]
-tessera_ast = { path = "../tessera_ast" }
 tessera_parser = { path = "../tessera_parser" }

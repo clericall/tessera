@@ -1,9 +1,14 @@
 # Rust / cargo build output
 /compiler/target/
+*.tbc
+.env*
+buildboard-*.json
+/buildboard
+/apps/buildboard
+/engine/bb
 
-# ---- tesserac-generated artifacts (C source + native binaries) ----
-# Generated C and executables land next to the examples, and some binaries
-# have no extension, so ignore the whole samples dir except the .ter sources.
+# ---- tesserac-generated artifacts, including earlier native builds ----
+# Keep source samples and ignore executables, including extensionless Unix binaries.
 compiler/samples/*
 !compiler/samples/*.ter
 !compiler/samples/*.bin

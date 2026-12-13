@@ -1,8 +1,7 @@
 // ---------------------------------------------------------------------------
 // Tessera chess engine — E2: bitboard movegen (plain/fixed-shift magic) + perft.
 // Squares 0..63 (a1=0, file=sq&7, rank=sq>>3). Types 1P 2N 3B 4R 5Q 6K (+W, -B).
-// Occupancy index uses `btable_index` (hardware pext under -mbmi2 / Tier C;
-// plain shift on Tier A/B). movegen copy-make. Validated against known perft.
+// `btable_index` uses BMI2 pext on Tier C and software bit extraction elsewhere.
 // ---------------------------------------------------------------------------
 // Tessera chess engine, split into modules. Each import is spliced in once.
 import "modules/types.ter";

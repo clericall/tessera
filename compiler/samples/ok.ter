@@ -1,4 +1,4 @@
-// Tessera lexer sample — clean input (used by the milestone demo).
+// Type aliases, enum discriminants, a struct and a compile-time table.
 type BitBoard = u64;
 
 enum Color { White = 0, Black = 1 }
@@ -9,16 +9,15 @@ struct Position {
     stm: Color,
 }
 
-const fn build_knight_table() -> [u64; 64] {
-    let t: [u64; 64] = default();
-    return t;
+const fn ranks() -> [BitBoard; 8] {
+    var masks: [BitBoard; 8] = [0; 8];
+    for row in 0..8 { masks[row] = 255 << (8 * row); }
+    return masks;
 }
 
-fn perft(pos: &Position, depth: i32) -> u64 {
-    if depth == 0 { return 1; }
-    var nodes: u64 = 0;
-    for i in 0..64 {
-        nodes = nodes + 0x1;
-    }
-    return nodes;
+fn main() -> i64 {
+    let rows = ranks();
+    let pos = Position { pieces: [rows[1] | rows[6], 0, 0, 0, 0, 0], colors: [rows[1], rows[6]], stm: Color::White };
+    print_i64(popcount(pos.pieces[0] & pos.colors[pos.stm]));
+    return 0;
 }

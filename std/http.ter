@@ -1,0 +1,19 @@
+// Import this module beside your route handler. A reply consumes its request.
+struct Request { id: i64, method: str, path: str }
+
+fn accept_request(listener: i64) -> Request {
+    let id = http_accept(listener);
+    return Request { id: id, method: http_method(id), path: http_path(id) };
+}
+
+fn reply_json(request: Request, status: i64, json: str) -> i64 {
+    return http_reply(request.id, status, "application/json", json + "\n");
+}
+
+fn reply_error(request: Request, status: i64, message: str) -> i64 {
+    return reply_json(request, status, "{\"error\":" + json_quote(message) + "}");
+}
+
+fn starts_with(text: str, prefix: str) -> bool {
+    return substr(text, 0, len(prefix)) == prefix;
+}

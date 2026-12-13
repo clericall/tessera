@@ -1,0 +1,23 @@
+const COUNT: i64 = 4;
+const GAPS: i64 = COUNT - 1;
+
+const fn square(n: i64) -> i64 {
+    return n * n;
+}
+
+const SQUARES: [i64; COUNT] = [square(0), square(1), square(2), square(3)];
+
+fn differences(values: [i64; COUNT]) -> [i64; GAPS] {
+    var gaps: [i64; GAPS] = [0; GAPS];
+    for i in 0..GAPS {
+        gaps[i] = values[i + 1] - values[i];
+    }
+    gaps
+}
+
+fn main() {
+    let gaps = differences(SQUARES);
+    for i in 0..GAPS {
+        print_i64(gaps[i]);
+    }
+}

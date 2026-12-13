@@ -25,7 +25,7 @@ $fastchess = "C:\Users\kolaimn\tools\fastchess\fastchess-windows-x86-64\fastches
 $engine = "compiler\samples\bbuci.exe"
 
 Write-Host "== building the engine =="
-& "compiler\target\debug\tesserac.exe" build "engine\bb.ter" -o "samples\bbuci.exe" --tier c
+& "compiler\target\debug\tesserac.exe" build "engine\bb.ter" -o $engine --tier c
 if ($LASTEXITCODE -ne 0) { throw "engine build failed" }
 
 if ($Games -gt 0) {

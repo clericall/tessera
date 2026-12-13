@@ -41,7 +41,7 @@ fn nnue_apply(c: Pos) -> Pos {
     var out: Pos = c;
     var k: i64 = 0;
     while k < NCNT {
-        let w: i64 = NDX[k] * NH;
+        var w: i64 = NDX[k] * NH;
         if NVW[k] == 1 { w = NFEAT * NH + w; }
         let sg: i64 = NSG[k];
         var q: i64 = 0;
@@ -88,7 +88,7 @@ fn nnue_eval(pos: Pos) -> i64 {
     var hidden: i64 = 0;
     var i: i64 = 0;
     while i < NH {
-        hidden += pos.acc[off + i] * NW2[i];
+        hidden += (pos.acc[off + i] as i64) * NW2[i];
         i += 1;
     }
     hidden = clip16(hidden);
@@ -121,7 +121,10 @@ fn nnue_load(path: str) -> bool {
     if m0 != 84 || m1 != 78 || m2 != 78 || m3 != 85 { fclose(h); return false; }
     let ver: i64 = fread_i32(h);
     let hs: i64 = fread_i32(h);
-    if ver != 1 || hs != NH { fclose(h); return false; }
+    if ver != 1 || hs != NH || fsize(h) != 16 + 4 * NH + 2 * NFEAT + 4 * NFEAT * NH {
+        fclose(h);
+        return false;
+    }
     NSCALE = fread_i32(h);
     if NSCALE <= 0 { NSCALE = 400; }
     var i: i64 = 0;

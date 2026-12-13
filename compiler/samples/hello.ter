@@ -1,0 +1,5 @@
+fn main() {
+    let name = if argc() > 0 { arg(0) } else { "Tessera" };
+    putstr("Hello, ");
+    print_str(concat(name, "!"));
+}

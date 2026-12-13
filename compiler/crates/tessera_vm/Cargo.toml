@@ -2,8 +2,11 @@
 name = "tessera_vm"
 version = "0.1.0"
 edition = "2021"
-description = "Tree-walking interpreter for Tessera's typed IR — runs .ter programs without C or clang"
+description = "Tessera interpreter and shared runtime primitives"
 
 [dependencies]
 tessera_check = { path = "../tessera_check" }
 tessera_ast = { path = "../tessera_ast" }
+
+[dev-dependencies]
+tessera_parser = { path = "../tessera_parser" }

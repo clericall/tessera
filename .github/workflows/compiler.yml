@@ -1,0 +1,35 @@
+name: Tessera
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test language, standalone bytecode, native engine and HTTP server
+        run: cargo test --workspace --locked --manifest-path compiler/Cargo.toml
+      - name: Build compiler
+        run: cargo build --release --locked --manifest-path compiler/Cargo.toml -p tesserac
+      - name: Build standalone service and portable bytecode
+        shell: bash
+        run: |
+          suffix=''
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then suffix=.exe; fi
+          mkdir dist
+          cp "compiler/target/release/tesserac$suffix" LICENSE dist/
+          cp apps/README.md dist/Buildboard.md
+          cp docs/wiki/Compiler.md dist/
+          "dist/tesserac$suffix" build apps/buildboard.ter -o "dist/buildboard$suffix"
+          "dist/tesserac$suffix" build apps/buildboard.ter --emit bytecode -o dist/buildboard.tbc
+      - name: Package compiler and service
+        uses: actions/upload-artifact@v4
+        with:
+          name: tesserac-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error

@@ -1,419 +1,338 @@
-//! tesserac — the Tessera compiler driver.
-//!
-//! Subcommands:
-//!   tesserac lex   <file.ter>            print the token stream (line:col)
-//!   tesserac parse <file.ter>            print the AST
-//!   tesserac check <file.ter>            type-check; print the typed IR
-//!   tesserac build <file.ter> [-o out]   emit C and compile to a native exe (clang)
-//!   tesserac run   <file.ter>            build to a temp exe and execute it
+//! Tessera command-line driver. All execution modes consume the same typed IR.
+mod native;
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use tessera_backend_c::emit_c;
-use tessera_check::check;
+use tessera_check::{check, Program, Type};
 use tessera_diag::SourceFile;
 use tessera_lexer::{tokenize, Tok};
-use tessera_parser::{parse, parse_file};
+use tessera_parser::parse_file_mapped;
 use tessera_vm::Vm;
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 3 {
-        eprintln!("usage: tesserac <lex|parse|check|build|run> <file.ter> [-o out]");
-        std::process::exit(2);
-    }
-    match args[1].as_str() {
-        "lex" => run_lex(&args[2]),
-        "parse" => run_parse(&args[2]),
-        "check" => run_check(&args[2]),
-        "build" => {
-            let mut file = String::new();
-            let mut out: Option<String> = None;
-            let mut tier: i64 = 1;
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "-o" => {
-                        out = args.get(i + 1).cloned();
-                        i += 2;
-                    }
-                    "--tier" => {
-                        tier = tier_from(args.get(i + 1).map(|s| s.as_str()).unwrap_or("a"));
-                        i += 2;
-                    }
-                    other => {
-                        if !other.starts_with('-') && file.is_empty() {
-                            file = other.to_string();
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            if file.is_empty() {
-                eprintln!("usage: tesserac build <file.ter> [-o out] [--tier a|b|c]");
-                std::process::exit(2);
-            }
-            run_build(&file, out, tier);
-        }
-        "run" => {
-            let mut file = String::new();
-            let mut interpret = false;
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--interpret" => {
-                        interpret = true;
-                        i += 1;
-                    }
-                    other => {
-                        if !other.starts_with('-') && file.is_empty() {
-                            file = other.to_string();
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            if file.is_empty() {
-                eprintln!("usage: tesserac run <file.ter> [--interpret]");
-                std::process::exit(2);
-            }
-            if interpret {
-                run_interpret(&file);
-            } else {
-                run_exec(&file);
-            }
-        }
-        other => {
-            eprintln!("unknown subcommand `{other}`");
-            std::process::exit(2);
-        }
-    }
+const HELP: &str = "Tessera compiler
+
+  tesserac new <directory> [--server]         Create a greeting or HTTP service
+  tesserac check <file.ter> [--dump]          Check types, optionally print typed IR
+  tesserac lex <file.ter>                     List tokens and locations
+  tesserac parse <file.ter>                   Show syntax after import expansion
+  tesserac run <file.ter> [--native | --interpret] [--tier a|b|c] [-- args...]
+  tesserac run <file.tbc> [-- args...]        Run saved Tessera bytecode
+  tesserac build <file.ter> [-o output] [--emit native|bytecode|rust] [--tier a|b|c]
+
+Run uses Tessera bytecode by default. Build produces a native executable with rustc.
+Tier a is portable. The x86-64 tiers b and c enable POPCNT and AVX2/BMI2 respectively.
+Use --version to print the compiler version.";
+
+fn new_project(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let dir = args
+        .next()
+        .filter(|s| !s.starts_with('-') && !s.is_empty())
+        .ok_or("expected a new directory name")?;
+    let server = match args.next().as_deref() {
+        None => false,
+        Some("--server") if args.next().is_none() => true,
+        _ => return Err("usage: tesserac new <directory> [--server]".into()),
+    };
+    let dir = Path::new(&dir);
+    fs::create_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let source = if server {
+        fs::write(
+            dir.join("http.ter"),
+            include_str!("../../../../std/http.ter"),
+        )
+        .map_err(|e| format!("cannot write http.ter: {e}"))?;
+        include_str!("../templates/server.ter")
+    } else {
+        include_str!("../../../samples/hello.ter")
+    };
+    let entry = dir.join("main.ter");
+    fs::write(&entry, source).map_err(|e| format!("cannot write {}: {e}", entry.display()))?;
+    println!(
+        "Created {}\nRun with tesserac run \"{}\"",
+        dir.display(),
+        entry.display()
+    );
+    Ok(())
 }
 
-fn split_out(rest: &[String]) -> (String, Option<String>) {
-    let mut file = None;
-    let mut out = None;
-    let mut i = 0;
-    while i < rest.len() {
-        if rest[i] == "-o" {
-            out = rest.get(i + 1).cloned();
-            i += 2;
-        } else {
-            file = Some(rest[i].clone());
-            i += 1;
-        }
-    }
-    (file.expect("missing input file"), out)
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Bytecode,
+    Interpret,
+    Native,
+    Rust,
 }
 
-fn read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("error: cannot read {path}: {e}");
-        std::process::exit(2);
+struct Options {
+    command: String,
+    path: PathBuf,
+    mode: Mode,
+    output: Option<PathBuf>,
+    tier: char,
+    dump: bool,
+    args: Vec<String>,
+}
+
+fn options(command: String, mut rest: impl Iterator<Item = String>) -> Result<Options, String> {
+    let build = command == "build";
+    let run = command == "run";
+    if !matches!(
+        command.as_str(),
+        "build" | "run" | "check" | "lex" | "parse"
+    ) {
+        return Err(format!("unknown command `{command}`"));
+    }
+    let (mut path, mut output, mut mode, mut tier) = (None, None, None, None);
+    let mut args = Vec::new();
+    let mut dump = false;
+    while let Some(arg) = rest.next() {
+        let mut next = || {
+            rest.next()
+                .filter(|s| !s.starts_with('-') && !s.is_empty())
+                .ok_or_else(|| format!("missing value for `{arg}`"))
+        };
+        match arg.as_str() {
+            "--" if run => {
+                args.extend(rest);
+                break;
+            }
+            "--native" if run && mode.is_none() => mode = Some(Mode::Native),
+            "--interpret" if run && mode.is_none() => mode = Some(Mode::Interpret),
+            "--dump" if command == "check" => dump = true,
+            "-o" if build && output.is_none() => output = Some(PathBuf::from(next()?)),
+            "--tier" if (build || run) && tier.is_none() => {
+                tier = Some(match next()?.to_ascii_lowercase().as_str() {
+                    "a" | "1" => 'a',
+                    "b" | "2" => 'b',
+                    "c" | "3" => 'c',
+                    _ => return Err("expected tier a, b or c".into()),
+                });
+            }
+            "--emit" if build && mode.is_none() => {
+                mode = Some(match next()?.as_str() {
+                    "bytecode" => Mode::Bytecode,
+                    "rust" => Mode::Rust,
+                    "native" => Mode::Native,
+                    _ => return Err("expected --emit native, bytecode or rust".into()),
+                });
+            }
+            _ if !arg.starts_with('-') && path.is_none() => path = Some(PathBuf::from(arg)),
+            _ => return Err(format!("unexpected argument `{arg}` for {command}")),
+        }
+    }
+    let path = path.ok_or("missing input file")?;
+    let mode = mode.unwrap_or(if build { Mode::Native } else { Mode::Bytecode });
+    if tier.is_some() && mode != Mode::Native {
+        return Err("--tier requires native compilation".into());
+    }
+    if path.extension().is_some_and(|ext| ext == "tbc") && !(run && mode == Mode::Bytecode) {
+        return Err("use `tesserac run file.tbc` to execute bytecode".into());
+    }
+    Ok(Options {
+        command,
+        path,
+        mode,
+        output,
+        tier: tier.unwrap_or('a'),
+        dump,
+        args,
     })
 }
 
-fn count_imports(src: &str) -> usize {
-    src.lines().filter(|l| l.trim_start().starts_with("import ")).count()
-}
-
-fn render(sf: &SourceFile, code: &str, span: (usize, usize), message: &str, help: &str) -> String {
-    sf.render(code, message, span, "", help)
-}
-
-fn run_lex(path: &str) {
-    let src = read(path);
-    let sf = SourceFile::new(path, &src);
-    let (toks, errs) = tokenize(&src);
-    if !errs.is_empty() {
-        for e in &errs {
-            eprint!("{}", render(&sf, "E0001", (e.span.lo, e.span.hi), &e.message, e.help.as_deref().unwrap_or("")));
-        }
-        eprintln!("{} lexical error(s)", errs.len());
-        std::process::exit(1);
-    }
-    for t in &toks {
-        let (line, col) = sf.line_col(t.span.lo);
-        let text = t.text(&src);
-        let show = if t.tok == Tok::Eof { "<eof>".to_string() } else { text.to_string() };
-        println!("{line:>4}:{col:<3} {:<9?} {}", t.tok, show);
-    }
-}
-
-fn run_parse(path: &str) {
-    let src = read(path);
-    let sf = SourceFile::new(path, &src);
-    print_front_diagnostics(&sf, &src);
-    let (module, _errs, _imported) = parse_file(Path::new(path));
-    let imps = count_imports(&src);
-    println!("parsed {} item(s) OK ({} import(s) expanded)", module.items.len(), imps);
-    println!("{module:#?}");
-}
-
-fn run_check(path: &str) {
-    let src = read(path);
-    let sf = SourceFile::new(path, &src);
-    print_front_diagnostics(&sf, &src);
-    let (module, perrs, imported) = parse_file(Path::new(path));
-    if !perrs.is_empty() || !imported.is_empty() {
-        for e in &perrs {
-            eprint!("{}", render(&sf, "E0002", (e.span.lo, e.span.hi), &e.message, e.help.as_deref().unwrap_or("")));
-        }
-        for d in &imported {
-            eprint!("{}", render_file_diagnostic(d));
-        }
-        eprintln!("{} parse error(s)", perrs.len() + imported.len());
-        std::process::exit(1);
-    }
-    let (prog, cerrs) = check(&module);
-    if !cerrs.is_empty() {
-        for e in &cerrs {
-            eprint!("{}", render(&sf, "E0003", (e.span.lo, e.span.hi), &e.message, e.help.as_deref().unwrap_or("")));
-        }
-        eprintln!("{} type error(s)", cerrs.len());
-        std::process::exit(1);
-    }
-    println!("typechecked OK: {} function(s)", prog.funcs.len());
-    println!("{prog:#?}");
-}
-
-/// Lex + parse + type-check. On failure, prints diagnostics and exits.
-fn compile_program(path: &str) -> tessera_check::Program {
-    let src = read(path);
-    let sf = SourceFile::new(path, &src);
-
-    let (_t, lex) = tokenize(&src);
-    if !lex.is_empty() {
-        for e in &lex {
-            eprint!("{}", render(&sf, "E0001", (e.span.lo, e.span.hi), &e.message, e.help.as_deref().unwrap_or("")));
-        }
-        eprintln!("{} lexical error(s)", lex.len());
-        std::process::exit(1);
-    }
-
-    let (module, perrs, imported) = parse_file(Path::new(path));
-    if !perrs.is_empty() || !imported.is_empty() {
-        for e in &perrs {
-            eprint!("{}", render(&sf, "E0002", (e.span.lo, e.span.hi), &e.message, e.help.as_deref().unwrap_or("")));
-        }
-        for d in &imported {
-            eprint!("{}", render_file_diagnostic(d));
-        }
-        eprintln!("{} parse error(s)", perrs.len() + imported.len());
-        std::process::exit(1);
-    }
-
-    let (prog, cerrs) = check(&module);
-    if !cerrs.is_empty() {
-        for e in &cerrs {
-            let msg = describe_item_error(&module, &e);
-            eprint!("{}", render(&sf, "E0003", (e.span.lo, e.span.hi), &msg, e.help.as_deref().unwrap_or("")));
-        }
-        eprintln!("{} type error(s)", cerrs.len());
-        std::process::exit(1);
-    }
-    prog
-}
-
-/// Splice errors are all reported against the root file, so say which module the
-/// offending item came from -- otherwise "cannot find function `eval_hce`" in a
-/// five-file engine gives no clue where to look.
-fn describe_item_error(module: &tessera_ast::Module, err: &tessera_check::CheckError) -> String {
-    for item in &module.items {
-        if err.span.lo >= item.span.lo && err.span.lo < item.span.hi {
-            return format!("[{}] {}", item_origin(item), err.message);
-        }
-    }
-    err.message.clone()
-}
-
-fn item_origin(item: &tessera_ast::Item) -> String {
-    match &item.kind {
-        tessera_ast::ItemKind::Fn(f) => f.name.clone(),
-        tessera_ast::ItemKind::Struct(def) => format!("struct {}", def.name),
-        tessera_ast::ItemKind::Enum(def) => format!("enum {}", def.name),
-        tessera_ast::ItemKind::Const { name, .. } => format!("const {}", name),
-        tessera_ast::ItemKind::Static { name, .. } => format!("static {}", name),
-        tessera_ast::ItemKind::TypeAlias { name, .. } => format!("type {}", name),
-        tessera_ast::ItemKind::Import { path } => format!("import {}", path),
-    }
-}
-
-/// Render a diagnostic that came from an imported module, with its own source.
-fn render_file_diagnostic(d: &tessera_parser::FileDiagnostic) -> String {
-    if d.src.is_empty() {
-        return format!(
-            "error[E0002]: {}\n  --> {}\n  = help: {}\n\n",
-            d.err.message,
-            d.path,
-            d.err.help.as_deref().unwrap_or("")
+fn lex(path: &Path) -> Result<(), String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let sf = SourceFile::new(path.display().to_string(), src);
+    let (tokens, errors) = tokenize(&sf.src);
+    for e in &errors {
+        eprint!(
+            "{}",
+            sf.render(
+                "E0001",
+                &e.message,
+                (e.span.lo, e.span.hi),
+                "",
+                e.help.as_deref().unwrap_or_default()
+            )
         );
     }
-    let sf = SourceFile::new(&d.path, &d.src);
-    sf.render("E0002", &d.err.message, (d.err.span.lo, d.err.span.hi), "", d.err.help.as_deref().unwrap_or(""))
+    if !errors.is_empty() {
+        return Err(format!("{} lexical error(s)", errors.len()));
+    }
+    for token in tokens {
+        let (line, col) = sf.line_col(token.span.lo);
+        let text = if token.tok == Tok::Eof {
+            "<eof>"
+        } else {
+            token.text(&sf.src)
+        };
+        println!("{line:>4}:{col:<3} {:<9?} {text}", token.tok);
+    }
+    Ok(())
 }
 
-/// Like `compile_program` but only prints (for `parse`/`check` where we don't exit
-/// on diagnostics — we abort before reaching the next stage).
-fn print_front_diagnostics(sf: &SourceFile, src: &str) {
-    let (_t, lex) = tokenize(src);
-    if !lex.is_empty() {
-        for e in &lex {
-            eprint!("{}", render(sf, "E0001", (e.span.lo, e.span.hi), &e.message, e.help.as_deref().unwrap_or("")));
-        }
-        eprintln!("{} lexical error(s); aborting", lex.len());
-        std::process::exit(1);
-    }
-    let (_m, perrs) = parse(src);
-    if !perrs.is_empty() {
-        for e in &perrs {
-            eprint!("{}", render(sf, "E0002", (e.span.lo, e.span.hi), &e.message, e.help.as_deref().unwrap_or("")));
-        }
-        eprintln!("{} parse error(s); aborting", perrs.len());
-        std::process::exit(1);
-    }
+fn report(path: &str, src: &str, error: &tessera_parser::ParseError) {
+    let sf = SourceFile::new(path, src);
+    eprint!(
+        "{}",
+        sf.render(
+            "E0002",
+            &error.message,
+            (error.span.lo, error.span.hi),
+            "",
+            error.help.as_deref().unwrap_or_default()
+        )
+    );
 }
 
-fn find_clang() -> Option<PathBuf> {
-    if let Ok(p) = env::var("TESSERA_CLANG") {
-        let p = PathBuf::from(p);
-        if p.exists() {
-            return Some(p);
+fn execute(opts: Options) -> Result<i32, String> {
+    let path = &opts.path;
+    let mut vm = Vm::interactive();
+    vm.set_args(opts.args.clone());
+    if path.extension().is_some_and(|ext| ext == "tbc") {
+        let code = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return tessera_bytecode::execute(&code, &mut vm).map(|n| n as i32);
+    }
+    if opts.command == "lex" {
+        return lex(path).map(|_| 0);
+    }
+    let (module, errors, imported, origins) = parse_file_mapped(path);
+    if !errors.is_empty() || !imported.is_empty() {
+        let src = fs::read_to_string(path).unwrap_or_default();
+        for e in &errors {
+            report(&path.display().to_string(), &src, e);
         }
-    }
-    if Command::new("clang").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
-        return Some(PathBuf::from("clang"));
-    }
-    if let Ok(home) = env::var("USERPROFILE") {
-        if let Some(p) = search_dir(&Path::new(&home).join("tools")) {
-            return Some(p);
+        for e in &imported {
+            report(&e.path, &e.src, &e.err);
         }
+        return Err(format!("{} source error(s)", errors.len() + imported.len()));
     }
-    if let Ok(pf) = env::var("ProgramFiles") {
-        let cand = Path::new(&pf).join("LLVM").join("bin").join("clang.exe");
-        if cand.exists() {
-            return Some(cand);
+    if opts.command == "parse" {
+        println!("parsed {} item(s) OK\n{module:#?}", module.items.len());
+        return Ok(0);
+    }
+    let (prog, errors) = check(&module);
+    for e in &errors {
+        let sf = if let Some((origin, src)) = e.item_index.and_then(|i| origins.get(i)) {
+            SourceFile::new(origin, &**src)
+        } else {
+            SourceFile::new(
+                path.display().to_string(),
+                fs::read_to_string(path).unwrap_or_default(),
+            )
+        };
+        eprint!(
+            "{}",
+            sf.render(
+                "E0003",
+                &e.message,
+                (e.span.lo, e.span.hi),
+                "",
+                e.help.as_deref().unwrap_or_default()
+            )
+        );
+    }
+    if !errors.is_empty() {
+        return Err(format!("{} type error(s)", errors.len()));
+    }
+    if opts.command == "check" {
+        println!("typechecked OK: {} function(s)", prog.funcs.len());
+        if opts.dump {
+            println!("{prog:#?}");
         }
+        return Ok(0);
     }
-    let cand = PathBuf::from(r"C:\Program Files\LLVM\bin\clang.exe");
-    if cand.exists() {
-        return Some(cand);
+    let main = prog
+        .funcs
+        .iter()
+        .find(|f| f.name == "main")
+        .ok_or("missing `fn main()` entry point")?;
+    if main.arity != 0 || !(main.ret.is_int() || main.ret == Type::Unit) {
+        return Err("`main` must take no parameters and return an integer or unit".into());
     }
-    None
-}
-
-fn search_dir(dir: &Path) -> Option<PathBuf> {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                let cand = p.join("bin").join("clang.exe");
-                if cand.exists() {
-                    return Some(cand);
-                }
+    if opts.command == "build" {
+        let output = opts.output.clone().unwrap_or_else(|| {
+            path.with_extension(match opts.mode {
+                Mode::Bytecode => "tbc",
+                Mode::Rust => "rs",
+                _ => env::consts::EXE_EXTENSION,
+            })
+        });
+        if let Ok(existing) = output.canonicalize() {
+            if path.canonicalize().as_ref().ok() == Some(&existing)
+                || origins.iter().any(|(file, _)| {
+                    Path::new(file).canonicalize().ok().as_ref() == Some(&existing)
+                })
+            {
+                return Err("output would overwrite the input or an imported file".into());
             }
         }
+        build(&prog, &output, &opts)?;
+        println!("built {}", output.display());
+        return Ok(0);
     }
-    None
+    match opts.mode {
+        Mode::Interpret => {
+            vm.load_program(&prog);
+            vm.run_main()
+                .map(|n| n as i32)
+                .map_err(|e| format!("runtime error: {e}"))
+        }
+        Mode::Bytecode => {
+            tessera_bytecode::execute(&tessera_bytecode::compile(&prog)?, &mut vm).map(|n| n as i32)
+        }
+        Mode::Native => native::run(&prog, opts.tier, &opts.args),
+        Mode::Rust => unreachable!(),
+    }
 }
 
-fn tier_from(s: &str) -> i64 {
-    match s.to_ascii_lowercase().as_str() {
-        "a" | "1" => 1,
-        "b" | "2" => 2,
-        "c" | "3" => 3,
-        _ => 1,
-    }
+fn build(prog: &Program, output: &Path, opts: &Options) -> Result<(), String> {
+    let bytes = match opts.mode {
+        Mode::Native => return native::build(prog, opts.tier, output),
+        Mode::Bytecode => tessera_bytecode::compile(prog)?,
+        Mode::Rust => tessera_backend_rust::emit_rust(prog).into_bytes(),
+        Mode::Interpret => unreachable!(),
+    };
+    fs::write(output, bytes).map_err(|e| format!("cannot write {}: {e}", output.display()))
 }
 
-fn compile_c(cfile: &str, out: &str, tier: i64) {
-    let clang = find_clang().unwrap_or_else(|| {
-        eprintln!("error: clang not found. Set TESSERA_CLANG to clang.exe, or install LLVM.");
+fn main() {
+    let mut args = env::args().skip(1);
+    let command = args.next().unwrap_or_else(|| "--help".into());
+    match command.as_str() {
+        "new" => {
+            if let Err(error) = new_project(args) {
+                eprintln!("error: {error}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        "--help" | "-h" | "help" => {
+            println!("{HELP}");
+            return;
+        }
+        "--version" | "-V" => {
+            println!("tesserac {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {}
+    }
+    let opts = options(command, args).unwrap_or_else(|e| {
+        eprintln!("error: {e}\nTry `tesserac --help`.");
         std::process::exit(2);
     });
-    let mut cmd = Command::new(&clang);
-    cmd.arg("-O2").arg("-fwrapv");
-    if tier >= 2 {
-        cmd.arg("-mpopcnt");
-    }
-    if tier >= 3 {
-        cmd.arg("-mavx2").arg("-mbmi2");
-    }
-    cmd.arg("-std=c11").arg("-w").arg(cfile).arg("-o").arg(out);
-    let status = cmd.status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            eprintln!("error: clang exited with {s}");
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("error: failed to run {clang:?}: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn run_build(path: &str, out: Option<String>, tier: i64) {
-    let prog = compile_program(path);
-    let c = emit_c(&prog);
-    let out = out.unwrap_or_else(|| default_out(path));
-    let cfile = format!("{out}.c");
-    fs::write(&cfile, &c).unwrap_or_else(|e| {
-        eprintln!("error: cannot write {cfile}: {e}");
-        std::process::exit(2);
+    // Recursive descent and reference interpretation need more than the small
+    // default Windows stack for real programs. Bytecode uses its own stack.
+    let worker = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || execute(opts));
+    let result = worker.map_err(|e| e.to_string()).and_then(|thread| {
+        thread
+            .join()
+            .unwrap_or_else(|_| Err("internal compiler error".into()))
     });
-    compile_c(&cfile, &out, tier);
-    println!("built {out} (C source: {cfile})");
-}
-
-fn run_exec(path: &str) {
-    let prog = compile_program(path);
-    let c = emit_c(&prog);
-    let tmp = env::temp_dir();
-    let base = tmp.join("tesserac_run");
-    let cfile = base.with_extension("c");
-    let exe = base.with_extension("exe");
-    fs::write(&cfile, &c).unwrap_or_else(|e| {
-        eprintln!("error: cannot write {cfile:?}: {e}");
-        std::process::exit(2);
-    });
-    compile_c(cfile.to_str().unwrap(), exe.to_str().unwrap(), 1);
-    let status = Command::new(&exe).status();
-    match status {
-        Ok(s) => std::process::exit(s.code().unwrap_or(0)),
-        Err(e) => {
-            eprintln!("error: failed to run {exe:?}: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Type-check and execute directly with the tree-walking VM — no C, no clang.
-fn run_interpret(path: &str) {
-    let prog = compile_program(path);
-    let mut vm = Vm::new();
-    vm.load_program(&prog);
-    match vm.run_main() {
-        Ok(code) => {
-            print!("{}", vm.stdout());
-            std::process::exit(code as i32);
-        }
-        Err(e) => {
-            eprintln!("runtime error: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn default_out(path: &str) -> String {
-    let p = Path::new(path);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("a");
-    let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
-    let mut out = parent.map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    out.push(format!("{stem}.exe"));
-    out.to_string_lossy().into_owned()
+    std::process::exit(result.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        1
+    }));
 }

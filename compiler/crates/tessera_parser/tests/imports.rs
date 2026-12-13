@@ -1,14 +1,14 @@
 //! Import expansion: recursive splicing, include-once, cycles, diagnostics.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tessera_ast::ItemKind;
-use tessera_parser::parse_file;
+use tessera_parser::{parse_file, parse_file_mapped};
 
 /// A throwaway directory per test so tests never see each other's files.
 fn fixture(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tesserac_import_{name}"));
+    let dir = std::env::temp_dir().join(format!("tesserac_import_{}_{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     for (rel, body) in files {
@@ -21,7 +21,7 @@ fn fixture(name: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
-fn fn_names(path: &PathBuf) -> Vec<String> {
+fn fn_names(path: &Path) -> Vec<String> {
     let (module, _root_errs, _imported) = parse_file(path);
     module
         .items
@@ -43,6 +43,54 @@ fn imports_splice_items_in_order() {
         ],
     );
     assert_eq!(fn_names(&dir.join("main.ter")), vec!["a", "main"]);
+}
+
+#[test]
+fn mapped_items_keep_local_spans_and_share_each_files_source() {
+    let root = "fn a() {}\nimport \"sub/b.ter\";\nimport \"c.ter\";\nfn d() {}";
+    let b = "fn b() {}\nimport \"../c.ter\";\nconst N = 5;";
+    let c = "fn c() {}\nimport \"main.ter\";";
+    let dir = fixture("mapped", &[("main.ter", root), ("sub/b.ter", b), ("c.ter", c)]);
+    let (module, errors, imported, origins) = parse_file_mapped(&dir.join("main.ter"));
+    assert!(errors.is_empty() && imported.is_empty(), "{errors:?} {imported:?}");
+    let expected = [
+        ("main.ter", root, "fn a() {}"),
+        ("sub/b.ter", b, "fn b() {}"),
+        ("c.ter", c, "fn c() {}"),
+        ("sub/b.ter", b, "const N = 5;"),
+        ("main.ter", root, "fn d() {}"),
+    ];
+    assert_eq!(origins.len(), expected.len());
+    assert_eq!(module.items.len(), origins.len());
+    for ((item, (path, src)), (file, contents, snippet)) in module.items.iter().zip(&origins).zip(expected) {
+        assert_eq!(fs::canonicalize(path).unwrap(), fs::canonicalize(dir.join(file)).unwrap());
+        assert_eq!(&**src, contents);
+        assert_eq!(&src[item.span.lo..item.span.hi], snippet);
+    }
+    assert_eq!(module.items[0].span, module.items[1].span);
+    assert!(std::sync::Arc::ptr_eq(&origins[0].1, &origins[4].1));
+    assert!(std::sync::Arc::ptr_eq(&origins[1].1, &origins[3].1));
+}
+
+#[test]
+fn engine_parses_with_an_origin_for_every_definition() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/bb.ter");
+    let (module, errors, imported, origins) = parse_file_mapped(&root);
+    assert!(errors.is_empty(), "{errors:?}");
+    if let Some(d) = imported.first() {
+        panic!("{}: {:?}", d.path, d.err);
+    }
+    assert_eq!(module.items.len(), origins.len());
+    let mut found_main = false;
+    for (item, (_, src)) in module.items.iter().zip(origins) {
+        let snippet = &src[item.span.lo..item.span.hi];
+        assert!(!snippet.is_empty());
+        if let ItemKind::Fn(f) = &item.kind {
+            assert!(snippet.contains(&format!("fn {}", f.name)), "{}", f.name);
+            found_main |= f.name == "main";
+        }
+    }
+    assert!(found_main);
 }
 
 #[test]
@@ -122,6 +170,55 @@ fn errors_inside_a_module_keep_their_own_location() {
     assert_eq!(d.path, dir.join("broken.ter").display().to_string());
     assert!(d.err.span.hi > d.err.span.lo);
     assert!(d.src.contains("fn broken("), "module source must travel with the diagnostic");
+}
+
+#[test]
+fn root_and_imported_lex_and_parse_errors_keep_file_local_offsets() {
+    let root = "import \"sub/lib.ter\";\n@\nfn bad( {}\nfn ok() {}";
+    let lib = "// café\n☃\nconst X = ;\nfn valid() {}";
+    let dir = fixture("errors", &[("main.ter", root), ("sub/lib.ter", lib)]);
+    let (module, errors, imported) = parse_file(&dir.join("main.ter"));
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(&root[errors[0].span.lo..errors[0].span.hi], "@");
+    assert!(errors[1].message.contains("identifier"));
+    assert_eq!(imported.len(), 2, "{imported:?}");
+    for d in &imported {
+        assert_eq!(d.src, lib);
+        assert_eq!(PathBuf::from(&d.path), dir.join("sub/lib.ter"));
+    }
+    let first = &imported[0].err;
+    assert_eq!(&lib[first.span.lo..first.span.hi], "☃");
+    assert!(first.message.contains('☃'));
+    assert!(imported[1].err.message.contains("expected expression"));
+    assert_eq!(module.items.len(), 2);
+}
+
+#[test]
+fn missing_nested_import_points_at_the_importer() {
+    let lib = "// library\nimport \"absent.ter\";";
+    let dir = fixture("missing_nested", &[("main.ter", "import \"lib.ter\";"), ("lib.ter", lib)]);
+    let (_, errors, imported) = parse_file(&dir.join("main.ter"));
+    assert!(errors.is_empty());
+    assert_eq!(imported.len(), 1);
+    let d = &imported[0];
+    assert_eq!(PathBuf::from(&d.path), dir.join("lib.ter"));
+    assert_eq!(&d.src[d.err.span.lo..d.err.span.hi], "import \"absent.ter\";");
+    assert!(d.err.message.contains("absent.ter"));
+}
+
+#[test]
+fn imported_error_storm_is_bounded_and_other_items_still_expand() {
+    let bad = "@".repeat(2_000);
+    let dir = fixture("many_errors", &[
+        ("main.ter", "import \"bad.ter\"; fn ok() {}"), ("bad.ter", &bad),
+    ]);
+    let (module, errors, imported, origins) = parse_file_mapped(&dir.join("main.ter"));
+    assert!(errors.is_empty());
+    assert_eq!(module.items.len(), 1);
+    assert_eq!(origins.len(), 1);
+    assert!(imported.len() < bad.len());
+    assert!(imported.last().unwrap().err.message.contains("omitted"));
+    assert_eq!(imported[0].src, bad);
 }
 
 #[test]

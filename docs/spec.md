@@ -1,199 +1,184 @@
-# The Tessera Language — Specification (v0.1, draft for approval)
+# Tessera language reference
 
-Tessera is a small, statically typed, AOT-compiled systems language with **no garbage collector,
-no hidden heap allocation, and no hidden control flow.** Value types and flat memory layouts by
-default, with first-class primitives for bit-heavy numeric code (bitboards) and small explicit SIMD
-types for NNUE-style inference. This document is the contract; it is deliberately short.
+This reference covers the language accepted by `tesserac`. Start with the [tutorial](language.md)
+for complete programs or [Compiler](wiki/Compiler.md) for commands and build outputs.
 
-> Scope note: this is **v1**. Generics, pattern matching, and modules-with-visibility are cut from v1
-> to keep the spec tiny; they are additive later. The engine does not need them.
+## Programs and imports
 
-## 1. Compilation model
-Pipeline: `lexer → parser → AST → typecheck → typed IR (3-address) → optimizer → backend`.
-Backends: **(B1) C** — emit readable C, compile with clang/gcc `-O3` (debug-friendly);
-**(B2) LLVM via inkwell** — after B1 passes all tests. Targets: x86-64 and aarch64. CPU tier selectable
-(`--tier A|B|C` or explicit `--features`). Diagnostics carry spans + line/col (`codespan-reporting`).
+Write UTF-8 source in `.ter` files. A runnable program needs one `main` function with no
+parameters. Omit the return type for a successful exit, or return an integer exit status.
+Use `argc()` and `arg(i)` for program arguments.
 
-Build tiers (for chess):
-- **Tier A** — SSE2/SSSE3 only; **software** popcount/ctz fallbacks; classic magic bitboards.
-- **Tier B** — SSE4.2 + POPCNT (+ optional AVX); classic magic bitboards.
-- **Tier C** — AVX2 + BMI2 (pext/pdep magics); SIMD NNUE via AVX2.
-Each tier exposes the NNUE SIMD path through the language's vector types.
+Top-level items are `import`, `type`, `struct`, `enum`, `const`, `static`, `fn` and `const fn`.
+With `import "helpers.ter";` the compiler resolves the path relative to the importing file
+and includes its definitions once, even through nested imports. All files share a namespace.
+See [the engine entry point](../engine/bb.ter) for an example.
 
-## 2. Lexical structure
-- Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Types are lowercase builtins (`u64`); user types CapWords.
-- Keywords: `let var const fn const struct enum static as return if else while for loop break
-  continue true false import asm`. (`const fn` is two keywords; context resolves.)
-- Literals: integer (`123`, `0x1F`, `0b1010`, with optional `_` separators, and typed via suffix or
-  inference), float (`1.5`, `1e-3`), bool, `()` unit. Integers are arbitrary-width at parse time; they
-  must resolve to a concrete integer type by inference or annotation.
-- Operators: `+ - * / % & | ^ ~ << >> == != < <= > >= && || ! = += -= *= &= |= ^= <<= >>=`. Deref `*p`
-  (prefix), address-of `&x`, member `.`, index `a[i]`, range `a..b` (exclusive) used in `for`.
-- Comments: `// line`, `/* block */`.
+## Names and literals
 
-## 3. Types
-Value types, flat layouts, known sizes:
-| Type | Size | Notes |
-|---|---|---|
-| `i8 i16 i32 i64` | 1/2/4/8 | two's complement; arithmetic **wraps** by default |
-| `u8 u16 u32 u64` | 1/2/4/8 | `u64` is the **bitboard** type |
-| `usize isize` | ptr-sized | indexing / sizes |
-| `f32 f64` | 4/8 | for tuning/analysis only; hot eval is integer |
-| `bool` | 1 | |
-| `()` | 0 | unit |
+Names are case-sensitive. Start with an ASCII letter or `_` and continue with ASCII letters,
+digits or `_`. Whitespace and newlines separate tokens. Use `//` for a line comment
+and `/* ... */` for a non-nesting block comment.
 
-- **`BitBoard`** is a *type alias* `type BitBoard = u64;` (documentation; real ops are builtins on u64).
-- **Arrays** `[T; N]`: value type, flat, **bounds-checked**; checks removable per-build (`bounds=false`)
-  or per-item `#[bounds(off)]`.
-- **Slices** `[]T`: (ptr,len) fat pointer; passing an array/slice does **not** copy.
-- **Pointers** `*T` and **references** `&T`: explicit, no borrow checker (systems language).
-- **Tuples** `(A, B, …)`: flat, value type. Unit `()` is the 0-tuple.
-- **Enums**: C-like (`enum Color { White = 0, Black = 1 }`), `#[repr(u8/i32/...)]`-controllable in v0.
-- **Option[T]**: minimal `Some(x)` / `None` (reserved; may be v0.x). `?`-postfix reserved.
-- **Vectors** (see §9): `i8x16 i16x8 i32x4 i64x2` and `i8x32 i16x16 i32x8 i64x4`.
+| Kind | Examples | Type |
+| --- | --- | --- |
+| Integer | `42`, `1_000`, `0xFF`, `0b1010` | The expected integer type, otherwise `i64` |
+| Float | `1.5`, `2e-3` | The expected floating-point type, otherwise `f64` |
+| Boolean | `true`, `false` | `bool` |
+| Byte | `'A'`, `'\n'` | `i64` |
+| String | `"hello"`, `"line\n"` | `str` |
+| Unit | `()` | The result of a function with no return type |
 
-Numeric rules: no implicit conversions. Widening/narrowing is via explicit `as`. Integer division/`%`
-follow two's complement; **wrap on overflow** (matches zobrist/hash expectations); checked variants
-(`checked_add`, …) are builtins.
+String escapes include `\n`, `\r`, `\t`, `\0`, `\\` and `\"`. A byte literal holds one ASCII
+character or escape. Use `\'` for a single quote. Indexing `s[i]` returns one byte as an `i64`
+in the range 0 through 255. For example, `len("é")` is 2 and `"é"[0]` is 195.
+Use `+` to join two strings and `==` or `!=` to compare their bytes.
 
-## 4. Memory model (no hidden allocations)
-- Locals and value types live on the **stack**; struct assignment **copies** (documented cost; pass
-  large structs by `&`).
-- The **only heap** is the explicit **arena**: `let a = Arena(); let buf = a.alloc(u64, 256);` — bump
-  allocation; reset to free. Search scratch uses this; zero per-node heap traffic.
-- Globals (`static`): allowed; must be const-initialized or zero-initialized (TT, embedded weights).
-- No closures, no boxing, no GC. The **only** implicit overhead is the bounds checks of §3, and those
-  are compile-time removable.
+## Types and conversions
 
-## 5. Items
-- `const NAME: T = <const-expr>;` — compile-time value (tables, magic constants).
-- `static NAME: T = <value>;` — mutable global storage (RAM-resident).
-- `fn name(a: T, b: U) -> R { … }` — function; `-> ()` optional for void.
-- `const fn name(...) -> R { … }` — pure, evaluated at compile time (see §8).
-- `struct Name { field: T, … }` — flat POD value type.
-- `enum Name { A = 0, B }` — C-like.
-- `import "path";` — multi-file composition (v1: minimal).
+- Signed integers are `i8`, `i16`, `i32` and `i64`. Unsigned integers are `u8`, `u16`, `u32` and `u64`. `isize` and `usize` currently use 64 bits.
+- Integer arithmetic wraps at the result width. Signed division truncates toward zero. Integer division and remainder by zero fail.
+- Binary integer operations use the larger operand width. The common type is unsigned if either operand is unsigned. Use `as` to make a conversion explicit, especially before comparing signed and unsigned values.
+- Floating-point types are `f32` and `f64`. Mixing them yields `f64`. Cast before combining integers and floats, as in `(n as f64) / 2.0`.
+- Assignments, calls and returns can convert between integer types or between float types. `as` also converts between numeric types and `bool`. A narrowing integer cast keeps the low bits.
+- `type Mask = u64;` gives an existing type another name.
 
-## 6. Statements & expressions
-- Bindings: `let x = e;` (immutable), `var x = e;` (mutable). Type annotation optional: `let x: u64 = e;`.
-- Control: `if c { } else if c2 { } else { }`; `while c { }`; `for x in 0..8 { }` and
-  `for x in slice { }`; `loop { }`; `break;` `continue;`.
-- Assignment & compound assignment (`+=` etc.). No prefix/postfix `++/--`.
-- `as` casts. Field `.`, index `a[i]`, call `f(x)`. Blocks are expressions: `let y = { let t = a + b; t * 2 };`.
+### Arrays, structs and enums
 
-## 7. First-class numeric primitives (builtins, on integers)
-`popcount(x) -> i32`, `ctz(x) -> i32`, `clz(x) -> i32`,
-`pext(x, mask) -> T`, `pdep(x, mask) -> T`, `rotl(x, r) -> T`, `rotr(x, r) -> T`, `clmul(a, b) -> T`.
-- `pext/pdep` are selected per tier at compile time; where BMI2 is absent they use a **correct software
-  fallback** and may also be runtime-dispatched. Magic bitboards on Tier A/B use classic (non-PEXT) magics.
-- `cpu_has("avx2"|"bmi2"|…) -> bool` — runtime feature query for single-binary dispatch.
+`[T; N]` is an array of `N` elements of type `T`. The length must be a nonnegative compile-time
+integer. Use `[2, 3, 5]` for a list and `[0; N]` for repetition. `len(array)` gives the
+element count as an `i64`. Array reads and writes check that `0 <= i` and `i < N`.
+String indexing also checks bounds.
 
-### 7.1 I/O builtins (implemented)
-Standard streams: `read_line() -> str`, `putstr(str)`, `putc(i64)`, `putint(i64)`, `flush()`,
-`now_ms() -> i64`.
+Declare a struct with `struct Point { x: i64, y: i64 }`. Supply each field once in a
+literal such as `Point { x: 2, y: 4 }`. Read fields with `p.x`. Assignments, arguments
+and returns copy array and struct values, including nested fields. Updating a copy leaves
+the original value intact.
 
-Binary file reads (little-endian, sequential; needed to load NNUE weight files):
+`enum Color { White = 0, Black }` defines the qualified names `Color::White` and
+`Color::Black` with values 0 and 1. The enum name and its variants use `i64`. An omitted
+value defaults to zero for the first variant and the previous value plus one thereafter.
 
-| builtin | signature | notes |
-|---|---|---|
-| `fopen` | `fopen(path: str) -> i64` | returns a handle, or `-1` if the file cannot be opened |
-| `fread_u8` | `fread_u8(h: i64) -> i64` | `0..255`, or `-1` at EOF/error |
-| `fread_i16` | `fread_i16(h: i64) -> i64` | sign-extended `i16` |
-| `fread_i32` | `fread_i32(h: i64) -> i64` | sign-extended `i32` |
-| `feof` | `feof(h: i64) -> bool` | true once the stream is exhausted (or `h < 0`) |
-| `fclose` | `fclose(h: i64) -> i64` | `0` on success, `-1` for an invalid handle |
+## Bindings, functions and control flow
 
-EOF is signalled by `-1` **and** by `feof`; `fread_i16`/`fread_i32` cannot use `-1` alone as a
-sentinel because it is a legitimate value of those ranges. Reads are unbuffered from the language's
-point of view — a short read yields `-1` rather than partially-filled data.
+| Form | Meaning |
+| --- | --- |
+| `let x = expr;` | Immutable local. The compiler infers its type. |
+| `var x: T = expr;` | Mutable local. The type annotation is optional with an initializer. |
+| `const NAME: T = expr;` | Immutable compile-time value. |
+| `static NAME: T = expr;` | Mutable global with a compile-time initializer. |
+| `fn add(a: i64, b: i64) -> i64 { a + b }` | Typed parameters and an integer result. |
+| `fn log(s: str) { print_str(s); }` | A function returning unit. |
 
-`fopen` takes a length-aware `str` (the bytes are copied into a NUL-terminated
-buffer), so `fopen(substr(line, i, n))` works. The string builtin `substr(s, start, len) -> str`
-returns a view into `s` and clamps out-of-range arguments.
+Use `var` for a local you plan to update, including through a field or index such as
+`board.cells[i]`. A `let` binding also protects its fields and elements from assignment.
+Parameters hold mutable local copies.
 
-### 7.2 String builtins (implemented)
+The last expression before `}` supplies a block's value. For example,
+`let area = { let side = 3; side * side };` binds `area` to 9. The name `side` stays
+inside the block. A semicolon after `side * side` would discard the result.
+A function can return its final expression or use `return value;` to exit early.
+Use `return;` for an early exit from a unit function.
 
-| builtin | signature | notes |
-|---|---|---|
-| `len` | `len(s: str) -> i64` | number of bytes in `s` |
-| `concat` | `concat(a: str, b: str) -> str` | byte-wise concatenation; result is heap-allocated by the runtime |
+- `if condition { a } else { b }` selects one branch. A value-producing `if` needs an `else` and compatible branch types. Use `else if` to chain tests.
+- `while condition { ... }` tests before each iteration. Conditions in `if` and `while` require `bool`.
+- `for i in lo..hi { ... }` counts up from `lo` to the exclusive upper bound `hi`. The loop variable is an `i64`.
+- `loop { ... }` repeats unconditionally. `break;` exits the innermost loop and `continue;` starts its next iteration.
 
-## 8. Compile-time evaluation
-- `const fn` must be **pure** (no I/O, no mutation of `static`/outer state, no external calls);
-  recursion allowed, depth-capped by the compiler.
-- `const` items/locals are folded at build time. **Attack tables and magic bitboards (including the
-  magic-number search) are produced here** — zero runtime setup, all in read-only data.
-- If a `const` expression can't be folded, it's a compile error (keeps guarantees strong).
+### Compile-time evaluation
 
-## 9. SIMD vector types (for NNUE)
-Widths track the tier; ops lower to AVX2 (SSE2 128-bit / AVX2 256-bit) or NEON, with scalar fallback:
-- Types: `i8x16 i16x8 i32x4 i64x2` (128) and `i8x32 i16x16 i32x8 i64x4` (256).
-- Ops: `load/store` (aligned + unaligned), `splat/broadcast`, `add sub` (per-lane), `mul` with
-  **widening** (`i16*i16→i32`), `widen_madd` (multiply-accumulate widening — the NNUE core),
-  horizontal `hsum`, `min max`, shifts, `and or xor xor` `not`, and compare→`select`.
-- `#[target_feature("avx2,bmi2")]` on a `fn` emits that ISA for the body; combine with a dispatcher
-  using `cpu_has(...)` for one binary across tiers.
-- `asm!(...)` escape hatch for tier-specific hot spots (e.g., hand-tuned pext).
+The compiler evaluates constants, static initializers and array lengths before execution.
+Constant data can include numbers, booleans, strings and arrays. Use a pure `const fn`
+to compute a value from its arguments and constants. It can update local variables, use
+loops and call other constant functions. Keep I/O, mutable globals and calls to ordinary
+functions out of these computations.
 
-## 10. Attributes
-`#[bounds(off)]`, `#[inline]` / `#[inline(always)]`, `#[target_feature("…")]`, `#[repr(T)]`,
-`#[noinline]`.
+The evaluator limits work and nesting depth. Nested expressions and dependencies count
+toward that depth. A cycle or a computation that exceeds a limit gives a compile-time error.
+See [tables.ter](../compiler/samples/tables.ter) for a table of squares built with `const fn`.
 
-## 11. Diagnostics
-Spans + line/column; readable primary/help messages; error codes. Example:
-```
-error[E0301]: type mismatch
-  --> engine\move.ter:42:20
-   |
-42 |     let slot: u64 = ctz(board);
-   |                    ^^^^^^^^^^^ expected `u64`, found `i32`
-   |
-help: use `as u64` to convert
-```
+## Operators
 
-## 12. Example — bitboards + perft
-```tessera
-type BitBoard = u64;
+The rows run from highest to lowest precedence. Binary operators at the same level
+group left to right, so `10 - 3 - 2` is 5. Assignment groups right to left.
 
-enum Color { White = 0, Black = 1 }
+| Operators | Purpose |
+| --- | --- |
+| `f(x)` `a[i]` `p.field` `as` | Call, index, field, cast |
+| `-` `!` `~` | Negation, logical negation, bitwise complement |
+| `*` `/` `%` | Product, quotient, integer remainder |
+| `+` `-` | Addition or string concatenation, subtraction |
+| `<<` `>>` | Shifts |
+| `&` | Bitwise AND |
+| `^` | Bitwise XOR |
+| `\|` | Bitwise OR |
+| `<` `<=` `>` `>=` | Ordering |
+| `==` `!=` | Equality, inequality |
+| `&&` | Logical AND |
+| `\|\|` | Logical OR |
+| `..` | Range in a `for` loop |
+| `=` `+=` `-=` `*=` `/=` `%=` `&=` `^=` `\|=` `<<=` `>>=` | Assignment and compound assignment |
 
-struct Position {
-    pieces: [u64; 6],      // by piece type
-    colors: [u64; 2],      // by color
-    stm: Color,
-    castling: u8,
-    ep: u8,                // en-passant square (64 = none)
-    half: u16, full: u16,
-}
+Booleans support `==`, `!=`, `!`, `&&` and `||`. `&&` skips the right operand when the left
+is false. `||` skips it when the left is true. This lets `len(s) > 0 && s[0] == 'A'`
+handle an empty string safely.
 
-const KNIGHT_ATT: [u64; 64] = build_knight_table();   // const fn -> folded at build time
+## Core builtins
 
-fn perft(pos: &Position, depth: i32) -> u64 {
-    if depth == 0 { return 1; }
-    var nodes: u64 = 0;
-    for mv in gen_moves(pos) {
-        let undo = make_move(pos, mv);
-        nodes += perft(pos, depth - 1);
-        unmake_move(pos, mv, undo);
-    }
-    return nodes;
-}
-```
+### Bit operations
 
-## 13. Example — NNUE inner layer (portable across tiers)
-```tessera
-#[target_feature("avx2")]
-fn nnue_dot_i8(weights: &[i8x32], inputs: &[i8x32], n: i32) -> i32 {
-    var acc = i32x8::splat(0);
-    var i: i32 = 0;
-    while i < n {
-        acc = acc.widen_madd(weights[i], inputs[i]);   // int8 dot -> int32, vectorized
-        i += 1;
-    }
-    return acc.hsum();
-}
-```
+| Signature | Result |
+| --- | --- |
+| `popcount(x: u64) -> i32` | Number of set bits. |
+| `ctz(x: u64) -> i32` | Number of trailing zero bits, 64 for zero. |
+| `clz(x: u64) -> i32` | Number of leading zero bits, 64 for zero. |
+| `pext(x: u64, mask: u64) -> u64` | Pack bits selected by `mask` into low bits, in increasing bit order. |
+| `pdep(x: u64, mask: u64) -> u64` | Scatter low bits of `x` into the selected positions, clearing the others. |
+| `rotl(x: u64, n: u64) -> u64` | Rotate left by `n` modulo 64. |
+| `rotr(x: u64, n: u64) -> u64` | Rotate right by `n` modulo 64. |
+| `clmul(a: u64, b: u64) -> u64` | Low 64 bits of the carryless product, using XOR for addition. |
+| `btable_index(occ: u64, mask: u64, shift: i64) -> i64` | Chess table index, equivalent to `pext(occ, mask) as i64`. The `shift` argument is ignored. |
 
-## 14. Explicit non-goals (v1)
-No GC, no closures, no exceptions, no RAII/destructors, no threads in-language (engine threads are
-host-level for now), no user generics, no `match`. These keep the spec small and the semantics predictable.
+### Strings, arguments and streams
+
+| Signature | Behavior |
+| --- | --- |
+| `len(s: str) -> i64` | Count bytes. |
+| `substr(s: str, start: i64, count: i64) -> str` | Take up to `count` bytes. Clamp the starting offset and length to the available range. |
+| `concat(a: str, b: str) -> str` | Join two byte strings. |
+| `argc() -> i64` | Count arguments, excluding the program name. |
+| `arg(index: i64) -> str` | Read a zero-based argument. An invalid index returns `""`. |
+| `read_line() -> str` | Read standard input and strip the line ending. A blank line and EOF both yield `""`. |
+| `print_str(s: str)` | Print a string value followed by a newline. |
+| `print_i64(x: i64)`, `print_uint(x: u64)`, `print_bool(x: bool)` | Print a decimal integer or `true`/`false`, followed by a newline. |
+| `putstr(s: str)`, `putint(x: i64)`, `putc(x: i64)` | Write a string, decimal integer or one byte without a newline. |
+| `flush()` | Flush standard output. |
+| `now_ms() -> i64` | Milliseconds since the Unix epoch. |
+
+### Binary files
+
+Relative paths start in the program's working directory. Reads advance the file position.
+Multi-byte values use little-endian byte order. A short read returns `-1` and sets EOF.
+
+| Signature | Behavior |
+| --- | --- |
+| `fopen(path: str) -> i64` | Open for reading. Return a handle or `-1` on failure. |
+| `fsize(h: i64) -> i64` | File length in bytes or `-1` on failure. |
+| `fseek(h: i64, absolute_offset: i64) -> i64` | Seek to an absolute byte offset. Success clears EOF and returns `0`. Failure returns `-1`. |
+| `fread_u8(h: i64) -> i64` | Read one unsigned byte. |
+| `fread_i16(h: i64) -> i64` | Read a signed 16-bit integer. |
+| `fread_i32(h: i64) -> i64` | Read a signed 32-bit integer. |
+| `feof(h: i64) -> bool` | True after a short read or for an invalid handle. |
+| `fclose(h: i64) -> i64` | Close the handle. Return `0` on success or `-1` for an invalid handle. |
+
+Check `feof(h)` **after** the read. Reading the final complete value leaves EOF false.
+The next read sets it. A signed read can return a valid `-1` while EOF is false.
+
+For HTTP, additional string helpers and persistence, see [Backend Development](wiki/Backend-Development.md)
+and the [Buildboard instructions](../apps/README.md).
+
+## Design proposals
+
+The [historical draft](design.md) includes proposals for pointers, references, slices,
+tuples, SIMD vectors, attributes and inline assembly. These features are outside the
+current language. Use `tesserac check` to validate a program.

@@ -1,0 +1,31 @@
+import "http.ter";
+
+fn route(req: Request) -> i64 {
+    if req.path == "/health" {
+        if req.method == "GET" || req.method == "HEAD" {
+            return reply_json(req, 200, "{\"ok\":true}");
+        }
+        return reply_error(req, 405, "use GET or HEAD");
+    }
+    if req.path == "/echo" {
+        if req.method != "POST" { return reply_error(req, 405, "use POST"); }
+        let message = json_quote(http_body(req.id));
+        return reply_json(req, 200, "{\"message\":" + message + "}");
+    }
+    return reply_error(req, 404, "unknown route");
+}
+
+fn main() -> i64 {
+    let address = if argc() > 0 { arg(0) } else { "127.0.0.1:8080" };
+    let server = http_listen(address);
+    if server < 0 { print_str("cannot listen on " + address); return 1; }
+    print_str("Listening on http://" + http_addr(server));
+    flush();
+    loop {
+        let request = accept_request(server);
+        if request.id < 0 { break; }
+        if route(request) < 0 { print_str("could not send reply"); }
+    }
+    http_close(server);
+    return 1;
+}
